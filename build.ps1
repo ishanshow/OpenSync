@@ -52,18 +52,35 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $basePath = (Get-Location).Path
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
 
-$files = Get-ChildItem -Path . -Recurse -File | Where-Object {
-    $_.FullName -notmatch '\\\.git\\' -and
-    $_.FullName -notmatch '\\server\\' -and
-    $_.FullName -notmatch '\\node_modules\\' -and
-    $_.FullName -notmatch '\\test\\' -and
-    $_.Name -notmatch '\.zip$' -and
-    $_.Name -ne '.gitignore' -and
-    $_.Name -ne 'README.md' -and
-    $_.Name -ne 'package-lock.json' -and
-    $_.Name -ne 'build.ps1' -and
-    $_.Name -ne 'icon-1024.png'
+# Explicit allowlist. A blocklist would silently include stray local files
+# (for example a .env) in the signed add-on package.
+$includeItems = @(
+    'manifest.json',
+    'background.js',
+    'content',
+    'popup',
+    'lib',
+    'icons'
+)
+
+$files = @()
+foreach ($item in $includeItems) {
+    $itemPath = Join-Path $basePath $item
+    if (-not (Test-Path $itemPath)) {
+        Write-Error "Missing required extension file/directory: $item"
+        exit 1
+    }
+
+    if ((Get-Item $itemPath).PSIsContainer) {
+        $files += Get-ChildItem -Path $itemPath -Recurse -File
+    } else {
+        $files += Get-Item $itemPath
+    }
 }
+
+$files = $files | Where-Object {
+    $_.Name -ne 'icon-1024.png'
+} | Sort-Object FullName
 
 foreach ($f in $files) {
     # Convert backslashes to forward slashes (zip spec + Firefox requirement)
