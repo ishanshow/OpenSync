@@ -928,6 +928,70 @@ const OpenSyncPlatformControllers = (function () {
         }
     };
 
+    // Trusted domains for automatic same-platform navigation. These are
+    // matched as exact hosts or subdomains, never as arbitrary substrings.
+    const platformDomains = {
+        youtube: ['youtube.com', 'youtu.be', 'youtube-nocookie.com'],
+        netflix: ['netflix.com'],
+        primevideo: [
+            'primevideo.com',
+            'amazon.com',
+            'amazon.co.uk',
+            'amazon.de',
+            'amazon.in',
+            'amazon.co.jp',
+            'amazon.ca',
+            'amazon.com.au',
+            'amazon.fr',
+            'amazon.it',
+            'amazon.es',
+            'amazon.com.br',
+            'amazon.com.mx',
+            'amazon.sg',
+            'amazon.ae',
+            'amazon.sa',
+            'amazon.se',
+            'amazon.pl',
+            'amazon.nl'
+        ],
+        hotstar: ['hotstar.com'],
+        global: []
+    };
+
+    let bridgeReadyPlatform = null;
+
+    function markBridgeReady(platform) {
+        if (!platforms[platform]) return;
+        bridgeReadyPlatform = platform;
+        console.log(`[OpenSync] Bridge ready for ${platform}`);
+    }
+
+    function isBridgeReady(platform) {
+        return !!platform && bridgeReadyPlatform === platform;
+    }
+
+    function normalizeHostname(hostname) {
+        return String(hostname || '').toLowerCase().replace(/\.$/, '');
+    }
+
+    function hostMatchesDomain(hostname, domain) {
+        const host = normalizeHostname(hostname);
+        return host === domain || host.endsWith('.' + domain);
+    }
+
+    function isUrlAllowedForPlatform(platform, urlValue) {
+        const domains = platformDomains[platform];
+        if (!domains) return false;
+
+        try {
+            const url = new URL(urlValue);
+            if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+            return domains.some((domain) => hostMatchesDomain(url.hostname, domain));
+        } catch (error) {
+            return false;
+        }
+    }
+
     // Find video using platform-specific selectors
     function findVideoForPlatform(platform) {
         const config = platforms[platform];
@@ -1081,9 +1145,9 @@ const OpenSyncPlatformControllers = (function () {
     function detectPlatform() {
         const hostname = window.location.hostname.toLowerCase();
 
-        for (const [key, config] of Object.entries(platforms)) {
-            if (config.hostnames.some(h => hostname.includes(h.replace('www.', '')))) {
-                console.log(`[OpenSync] Auto-detected platform: ${config.name}`);
+        for (const [key, domains] of Object.entries(platformDomains)) {
+            if (domains.length > 0 && domains.some((domain) => hostMatchesDomain(hostname, domain))) {
+                console.log(`[OpenSync] Auto-detected platform: ${platforms[key].name}`);
                 return key;
             }
         }
@@ -1103,11 +1167,12 @@ const OpenSyncPlatformControllers = (function () {
 
     // Check if current site matches selected platform
     function isOnCorrectPlatform(platform) {
-        const config = platforms[platform];
-        if (!config) return true; // Unknown platform, allow
+        const domains = platformDomains[platform];
+        if (!domains) return true; // Unknown platform, allow
+        if (domains.length === 0) return true; // Global mode works everywhere
 
         const hostname = window.location.hostname.toLowerCase();
-        return config.hostnames.some(h => hostname.includes(h.replace('www.', '')));
+        return domains.some((domain) => hostMatchesDomain(hostname, domain));
     }
 
     return {
@@ -1116,6 +1181,9 @@ const OpenSyncPlatformControllers = (function () {
         getPlatformConfig,
         getPlatformName,
         isOnCorrectPlatform,
+        isUrlAllowedForPlatform,
+        markBridgeReady,
+        isBridgeReady,
         getController,
         platforms
     };

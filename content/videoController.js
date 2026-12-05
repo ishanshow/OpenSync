@@ -17,6 +17,7 @@ const OpenSyncVideoController = (function () {
     let seekDebounceTimer = null;
     let retryCount = 0;
     let videoObserver = null;
+    let videoRetryTimer = null;
     let currentPlatform = null; // Platform type: 'netflix', 'primevideo', 'hotstar'
     const SEEK_DEBOUNCE_MS = 300;
     const REMOTE_ACTION_WINDOW_MS = 1500; // Ignore local events for this long after remote command
@@ -99,6 +100,7 @@ const OpenSyncVideoController = (function () {
                 const fallback = findVideoElement();
                 if (fallback) {
                     console.log('[OpenSync] Replacement video found immediately');
+                    stopVideoRetry();
                     videoElement = fallback;
                     attachEventListeners();
                     notifyVideoFound();
@@ -116,6 +118,7 @@ const OpenSyncVideoController = (function () {
                             const rect = video.getBoundingClientRect();
                             if (rect.width > 200 && rect.height > 100) {
                                 console.log(`[OpenSync] Dynamic video found in ${frameInfo} (${rect.width}x${rect.height})`);
+                                stopVideoRetry();
                                 videoElement = video;
                                 attachEventListeners();
                                 notifyVideoFound();
@@ -136,6 +139,34 @@ const OpenSyncVideoController = (function () {
     }
 
 
+    function stopVideoRetry() {
+        if (videoRetryTimer) {
+            clearInterval(videoRetryTimer);
+            videoRetryTimer = null;
+        }
+    }
+
+    function startVideoRetry() {
+        stopVideoRetry();
+        retryCount = 0;
+
+        videoRetryTimer = setInterval(() => {
+            retryCount++;
+
+            videoElement = findVideoElement();
+            if (videoElement) {
+                stopVideoRetry();
+                attachEventListeners();
+                notifyVideoFound();
+                return;
+            }
+
+            if (retryCount >= MAX_RETRIES) {
+                stopVideoRetry();
+            }
+        }, RETRY_INTERVAL);
+    }
+
     // Initialize video controller
     function init(callbacks = {}, platform = null) {
         eventCallbacks = callbacks;
@@ -152,32 +183,31 @@ const OpenSyncVideoController = (function () {
             }
         }
 
+        // Always watch for video swaps/detaches. Previously this was only set up
+        // when no video existed on first load, so later player swaps were missed.
+        if (document.body || document.documentElement) {
+            setupVideoObserver(callbacks);
+        }
+
         videoElement = findVideoElement();
 
         if (!videoElement) {
             console.log(`[OpenSync] No video element found in ${frameInfo}, will keep looking...`);
-
-            // Set up observer for dynamically added videos
-            if (document.body || document.documentElement) {
-                setupVideoObserver(callbacks);
-            }
-
-            // Also retry periodically
-            if (retryCount < MAX_RETRIES) {
-                retryCount++;
-                setTimeout(() => {
-                    videoElement = findVideoElement();
-                    if (videoElement) {
-                        attachEventListeners();
-                        notifyVideoFound();
-                    }
-                }, RETRY_INTERVAL);
-            }
+            startVideoRetry();
             return false;
         }
 
+        stopVideoRetry();
         attachEventListeners();
         notifyVideoFound();
+
+        if (!isMainFrame) {
+            // Metadata may not be available on the first announcement.
+            setTimeout(() => {
+                if (videoElement) notifyVideoFound();
+            }, 2000);
+        }
+
         return true;
     }
 
@@ -193,12 +223,34 @@ const OpenSyncVideoController = (function () {
                     source: 'OPENSYNC_IFRAME',
                     type: 'VIDEO_FOUND',
                     frameId: window.location.href,
-                    state: state
+                    state: state,
+                    frameUrl: window.location.href
                 }, '*');
                 console.log('[OpenSync] Sent VIDEO_FOUND to parent frame');
             } catch (e) {
                 console.warn('[OpenSync] Could not notify parent frame:', e);
             }
+        }
+    }
+
+    function notifyPlaybackBlocked(error) {
+        const reason = error && error.name ? error.name : 'PlaybackBlocked';
+
+        if (!isMainFrame) {
+            try {
+                window.parent.postMessage({
+                    source: 'OPENSYNC_IFRAME',
+                    type: 'PLAYBACK_BLOCKED',
+                    reason,
+                    frameId: window.location.href
+                }, '*');
+            } catch (e) {
+                // Ignore cross-origin failures.
+            }
+        }
+
+        if (eventCallbacks.onPlaybackBlocked) {
+            eventCallbacks.onPlaybackBlocked(reason);
         }
     }
 
@@ -290,6 +342,7 @@ const OpenSyncVideoController = (function () {
         if (videoElement) {
             removeEventListeners();
         }
+        stopVideoRetry();
         if (platform) {
             currentPlatform = platform;
         }
@@ -327,6 +380,7 @@ const OpenSyncVideoController = (function () {
         videoElement.addEventListener('waiting', handleBuffering);
         videoElement.addEventListener('playing', handlePlaying);
         videoElement.addEventListener('timeupdate', handleTimeUpdate);
+        videoElement.addEventListener('loadedmetadata', handleLoadedMetadata);
 
         console.log(`[OpenSync] Video event listeners attached in ${frameInfo}`);
     }
@@ -341,6 +395,7 @@ const OpenSyncVideoController = (function () {
         videoElement.removeEventListener('waiting', handleBuffering);
         videoElement.removeEventListener('playing', handlePlaying);
         videoElement.removeEventListener('timeupdate', handleTimeUpdate);
+        videoElement.removeEventListener('loadedmetadata', handleLoadedMetadata);
     }
 
     // Event handlers
@@ -475,6 +530,15 @@ const OpenSyncVideoController = (function () {
         }
     }
 
+    function handleLoadedMetadata() {
+        if (!isMainFrame) {
+            // Announce again after duration becomes available. The parent uses
+            // duration to distinguish the main video from short ad/preview
+            // videos in other frames.
+            notifyVideoFound();
+        }
+    }
+
     // Get current video state
     function getState() {
         // First, try to refresh video element reference for platforms that may swap videos
@@ -527,7 +591,9 @@ const OpenSyncVideoController = (function () {
             playbackRate: videoElement.playbackRate,
             buffered: getBufferedRange(),
             volume: videoElement.volume,
-            muted: videoElement.muted
+            muted: videoElement.muted,
+            videoWidth: videoElement.videoWidth || 0,
+            videoHeight: videoElement.videoHeight || 0
         };
 
         console.log('[OpenSync] getState:', state.currentTime.toFixed(2), 'playing:', state.isPlaying, 'duration:', state.duration?.toFixed(0));
@@ -547,10 +613,23 @@ const OpenSyncVideoController = (function () {
         expectedRemoteState = expectedState;
         if (remoteActionTimer) clearTimeout(remoteActionTimer);
         remoteActionTimer = setTimeout(() => {
+            if (!videoElement) {
+                isRemoteAction = false;
+                expectedRemoteState = null;
+                remoteActionTimer = null;
+                return;
+            }
+
             // Verify state before releasing lock
             if (expectedRemoteState === 'playing' && videoElement.paused) {
                 console.log('[OpenSync] Remote action watchdog: Video failed to play! Forcing retry...');
-                videoElement.play().catch(e => console.warn('[OpenSync] Watchdog retry failed:', e));
+                const retry = videoElement.play();
+                if (retry && retry.catch) {
+                    retry.catch(e => {
+                        console.warn('[OpenSync] Watchdog retry failed:', e);
+                        notifyPlaybackBlocked(e);
+                    });
+                }
             } else if (expectedRemoteState === 'paused' && !videoElement.paused) {
                 console.log('[OpenSync] Remote action watchdog: Video failed to pause! Forcing retry...');
                 videoElement.pause();
@@ -562,9 +641,20 @@ const OpenSyncVideoController = (function () {
         }, REMOTE_ACTION_WINDOW_MS);
     }
 
+    function isBridgeReady() {
+        return !!(
+            currentPlatform &&
+            window.OpenSyncPlatformControllers &&
+            typeof window.OpenSyncPlatformControllers.isBridgeReady === 'function' &&
+            window.OpenSyncPlatformControllers.isBridgeReady(currentPlatform)
+        );
+    }
+
     function play() {
-        // Check for platform override
-        if (currentPlatform && window.OpenSyncPlatformControllers) {
+        // Check for platform override, but only when the page bridge confirmed
+        // it loaded. Otherwise fall back to the native element so a blocked CSP
+        // does not silently swallow every remote command.
+        if (currentPlatform && window.OpenSyncPlatformControllers && isBridgeReady()) {
             const config = window.OpenSyncPlatformControllers.getController(currentPlatform);
             if (config && config.controls && config.controls.play) {
                 setRemoteAction('playing');
@@ -580,16 +670,19 @@ const OpenSyncVideoController = (function () {
         }
         setRemoteAction('playing');
         console.log(`[OpenSync] Remote PLAY command in ${frameInfo}`);
-        videoElement.play().catch((e) => {
-            console.error('[OpenSync] Play failed:', e);
-            // If play fails, we might not get events, but timeout will clear flag
-        });
+        const playPromise = videoElement.play();
+        if (playPromise && playPromise.catch) {
+            playPromise.catch((e) => {
+                console.error('[OpenSync] Play failed:', e);
+                notifyPlaybackBlocked(e);
+            });
+        }
         return true;
     }
 
     function pause() {
-        // Check for platform override
-        if (currentPlatform && window.OpenSyncPlatformControllers) {
+        // Check for platform override, but only when the bridge is ready.
+        if (currentPlatform && window.OpenSyncPlatformControllers && isBridgeReady()) {
             const config = window.OpenSyncPlatformControllers.getController(currentPlatform);
             if (config && config.controls && config.controls.pause) {
                 setRemoteAction('paused');
@@ -610,8 +703,13 @@ const OpenSyncVideoController = (function () {
     }
 
     function seek(time) {
-        // Check for platform override
-        if (currentPlatform && window.OpenSyncPlatformControllers) {
+        if (typeof time !== 'number' || !Number.isFinite(time) || time < 0) {
+            console.warn('[OpenSync] Cannot seek: invalid time', time);
+            return false;
+        }
+
+        // Check for platform override, but only when the bridge is ready.
+        if (currentPlatform && window.OpenSyncPlatformControllers && isBridgeReady()) {
             const config = window.OpenSyncPlatformControllers.getController(currentPlatform);
             if (config && config.controls && config.controls.seek) {
                 setRemoteAction();
@@ -630,6 +728,23 @@ const OpenSyncVideoController = (function () {
         lastSeekTime = time;
         console.log(`[OpenSync] Remote SEEK to ${time.toFixed(2)}s in ${frameInfo}`);
         videoElement.currentTime = time;
+        return true;
+    }
+
+    // Called from a real user gesture (the "Click to start playback" prompt).
+    // This bypasses the asynchronous bridge so browser user activation applies.
+    function resumePlayback() {
+        videoElement = videoElement || findVideoElement();
+        if (!videoElement) return false;
+
+        setRemoteAction('playing');
+        const playPromise = videoElement.play();
+        if (playPromise && playPromise.catch) {
+            playPromise.catch((e) => {
+                console.warn('[OpenSync] Resume playback failed:', e);
+                notifyPlaybackBlocked(e);
+            });
+        }
         return true;
     }
 
@@ -681,6 +796,7 @@ const OpenSyncVideoController = (function () {
     // Cleanup
     function destroy() {
         removeEventListeners();
+        stopVideoRetry();
         if (videoObserver) {
             videoObserver.disconnect();
             videoObserver = null;
@@ -699,6 +815,7 @@ const OpenSyncVideoController = (function () {
         play,
         pause,
         seek,
+        resumePlayback,
         setPlaybackRate,
         syncToState,
         isAvailable,

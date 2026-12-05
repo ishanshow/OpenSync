@@ -6,6 +6,7 @@ const OpenSyncWebSocketClient = (function () {
     let serverUrl = (typeof OpenSyncProtocol !== 'undefined' && OpenSyncProtocol.DEFAULT_SERVER_URL) || 'wss://opensync.onrender.com';
     let roomCode = null;
     let username = 'User';
+    let clientId = null;
     let isConnected = false;
     let reconnectAttempts = 0;
     let reconnectTimer = null;
@@ -13,14 +14,36 @@ const OpenSyncWebSocketClient = (function () {
     let intentionalDisconnect = false;
     let isReconnecting = false;
     let keepaliveInterval = null;
+    let pendingConnectReject = null;
 
-    const MAX_RECONNECT_ATTEMPTS = 10;
+    const MAX_RECONNECT_ATTEMPTS = 12;
     const RECONNECT_DELAY = 2000;
     const WS_CONNECT_TIMEOUT = 15000;
     const KEEPALIVE_INTERVAL = 30000;
 
     const WAKE_MAX_ATTEMPTS = 20;
     const WAKE_POLL_INTERVAL = 3000;
+    const WAKE_FETCH_TIMEOUT = 8000;
+
+    function normalizeServerUrl(url) {
+        if (typeof url !== 'string') return null;
+
+        let value = url.trim();
+        if (!value) return null;
+
+        value = value.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+        if (!/^wss?:\/\//i.test(value)) {
+            return null;
+        }
+
+        try {
+            const parsed = new URL(value);
+            if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+            return parsed.href.replace(/\/$/, '');
+        } catch (error) {
+            return null;
+        }
+    }
 
     function getHttpUrl() {
         return serverUrl
@@ -47,18 +70,15 @@ const OpenSyncWebSocketClient = (function () {
     function wakeServer(onStatus) {
         const healthUrl = getHttpUrl() + '/health';
         let attempt = 0;
-        const WAKE_FETCH_TIMEOUT = 8000;
 
         return new Promise((resolve, reject) => {
             function poll() {
                 attempt++;
                 if (onStatus) onStatus('waking', attempt);
-                console.log(`[OpenSync] Wake ping ${attempt}/${WAKE_MAX_ATTEMPTS}: ${healthUrl}`);
 
                 fetch(healthUrl, { signal: AbortSignal.timeout(WAKE_FETCH_TIMEOUT) })
                     .then(res => {
                         if (res.ok) {
-                            console.log('[OpenSync] Server is awake');
                             if (onStatus) onStatus('ready', attempt);
                             resolve(true);
                         } else {
@@ -66,7 +86,6 @@ const OpenSyncWebSocketClient = (function () {
                         }
                     })
                     .catch(err => {
-                        console.log(`[OpenSync] Wake ping failed (${attempt}/${WAKE_MAX_ATTEMPTS}):`, err.message);
                         if (attempt >= WAKE_MAX_ATTEMPTS) {
                             if (onStatus) onStatus('failed', attempt);
                             reject(new Error('Server did not wake after ' + WAKE_MAX_ATTEMPTS + ' attempts'));
@@ -79,19 +98,83 @@ const OpenSyncWebSocketClient = (function () {
         });
     }
 
+    async function quickWake() {
+        if (!serverUrl) return;
+        try {
+            await fetch(getHttpUrl() + '/health', {
+                signal: AbortSignal.timeout(WAKE_FETCH_TIMEOUT)
+            });
+        } catch (error) {
+            // Reconnect still proceeds; the server may already be up.
+        }
+    }
+
     function connect(url, callbacks = {}) {
-        serverUrl = url || serverUrl;
+        const previousUrl = serverUrl;
+        const normalized = normalizeServerUrl(url || serverUrl);
+        if (!normalized) {
+            return Promise.reject(new Error('Invalid server URL'));
+        }
+
+        serverUrl = normalized;
         eventCallbacks = callbacks;
+
         if (!isReconnecting) {
             intentionalDisconnect = false;
         }
 
-        return new Promise((resolve, reject) => {
-            try {
-                ws = new WebSocket(serverUrl);
+        // Reuse a healthy connection instead of opening a second socket.
+        if (isConnected && ws && ws.readyState === WebSocket.OPEN && previousUrl === normalized) {
+            return Promise.resolve(true);
+        }
 
-                ws.onopen = () => {
-                    console.log('[OpenSync] WebSocket connected');
+        if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+            if (pendingConnectReject) {
+                const rejectPrevious = pendingConnectReject;
+                pendingConnectReject = null;
+                rejectPrevious(new Error('Connection superseded'));
+            }
+
+            try {
+                ws.close(4000, 'Reconnecting');
+            } catch (error) {
+                // Ignore
+            }
+        }
+
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let timeoutId = null;
+            let socket = null;
+
+            function finishReject(error) {
+                if (settled) return;
+                settled = true;
+                if (timeoutId) clearTimeout(timeoutId);
+                if (pendingConnectReject === finishReject) pendingConnectReject = null;
+                reject(error);
+            }
+
+            function finishResolve(value) {
+                if (settled) return;
+                settled = true;
+                if (timeoutId) clearTimeout(timeoutId);
+                if (pendingConnectReject === finishReject) pendingConnectReject = null;
+                resolve(value);
+            }
+
+            pendingConnectReject = finishReject;
+
+            try {
+                socket = new WebSocket(serverUrl);
+                ws = socket;
+
+                socket.onopen = () => {
+                    if (socket !== ws) {
+                        try { socket.close(4000, 'Superseded'); } catch (error) {}
+                        return;
+                    }
+
                     isConnected = true;
                     reconnectAttempts = 0;
 
@@ -100,26 +183,34 @@ const OpenSyncWebSocketClient = (function () {
                     const wasReconnecting = isReconnecting;
                     isReconnecting = false;
 
-                    if (eventCallbacks.onConnect) {
-                        eventCallbacks.onConnect();
-                    }
+                    if (eventCallbacks.onConnect) eventCallbacks.onConnect();
                     if (wasReconnecting && eventCallbacks.onReconnected) {
                         eventCallbacks.onReconnected();
                     }
-                    resolve(true);
+
+                    finishResolve(true);
                 };
 
-                ws.onmessage = (event) => {
+                socket.onmessage = (event) => {
+                    if (socket !== ws) return;
                     handleMessage(event.data);
                 };
 
-                ws.onclose = (event) => {
-                    console.log('[OpenSync] WebSocket closed', event.code);
+                socket.onclose = (event) => {
+                    if (socket !== ws) return;
+
                     isConnected = false;
                     stopKeepalive();
 
-                    // During reconnection attempts, close events come from failed
-                    // reconnect sockets -- handled by scheduleReconnect's catch block
+                    // 4001 = this connection was replaced by a newer session
+                    // with the same client identity. 4008 = the server rate
+                    // limited this client. Reconnecting would fight the server.
+                    if (event.code === 4001 || event.code === 4008) {
+                        intentionalDisconnect = true;
+                        if (eventCallbacks.onDisconnect) eventCallbacks.onDisconnect();
+                        return;
+                    }
+
                     if (isReconnecting || intentionalDisconnect) {
                         return;
                     }
@@ -127,33 +218,32 @@ const OpenSyncWebSocketClient = (function () {
                     if (roomCode && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                         isReconnecting = true;
                         if (eventCallbacks.onReconnecting) {
-                            eventCallbacks.onReconnecting(1);
+                            eventCallbacks.onReconnecting(reconnectAttempts + 1);
                         }
                         scheduleReconnect();
-                    } else {
-                        if (eventCallbacks.onDisconnect) {
-                            eventCallbacks.onDisconnect();
-                        }
+                    } else if (eventCallbacks.onDisconnect) {
+                        eventCallbacks.onDisconnect();
                     }
                 };
 
-                ws.onerror = (error) => {
+                socket.onerror = (error) => {
                     console.error('[OpenSync] WebSocket error:', error);
-                    if (!isReconnecting && eventCallbacks.onError) {
+                    if (socket === ws && !isReconnecting && eventCallbacks.onError) {
                         eventCallbacks.onError(error);
                     }
-                    reject(error);
+                    if (socket === ws && !isConnected) {
+                        finishReject(error);
+                    }
                 };
 
-                setTimeout(() => {
-                    if (!isConnected) {
-                        ws.close();
-                        reject(new Error('Connection timeout'));
+                timeoutId = setTimeout(() => {
+                    if (socket === ws && !isConnected) {
+                        try { socket.close(); } catch (error) {}
+                        finishReject(new Error('Connection timeout'));
                     }
                 }, WS_CONNECT_TIMEOUT);
-
             } catch (error) {
-                reject(error);
+                finishReject(error);
             }
         });
     }
@@ -161,19 +251,33 @@ const OpenSyncWebSocketClient = (function () {
     function scheduleReconnect() {
         if (reconnectTimer) return;
 
+        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            isReconnecting = false;
+            if (eventCallbacks.onReconnectFailed) eventCallbacks.onReconnectFailed();
+            return;
+        }
+
         reconnectAttempts++;
         const delay = Math.min(RECONNECT_DELAY * reconnectAttempts, 15000);
-        console.log(`[OpenSync] Reconnecting in ${delay}ms... attempt ${reconnectAttempts}`);
 
         reconnectTimer = setTimeout(async () => {
             reconnectTimer = null;
+
+            if (intentionalDisconnect) return;
+
+            // Render's free tier can take a few minutes to wake. A light health
+            // ping during later reconnect attempts gives it a chance to boot
+            // before we spend the full WebSocket timeout.
+            if (reconnectAttempts >= 3) {
+                await quickWake();
+            }
+
             try {
                 await connect(serverUrl, eventCallbacks);
                 if (roomCode) {
                     joinRoom(roomCode, username);
                 }
-            } catch (e) {
-                console.log(`[OpenSync] Reconnect attempt ${reconnectAttempts} failed`);
+            } catch (error) {
                 if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                     if (eventCallbacks.onReconnecting) {
                         eventCallbacks.onReconnecting(reconnectAttempts + 1);
@@ -181,47 +285,36 @@ const OpenSyncWebSocketClient = (function () {
                     scheduleReconnect();
                 } else {
                     isReconnecting = false;
-                    if (eventCallbacks.onReconnectFailed) {
-                        eventCallbacks.onReconnectFailed();
-                    }
+                    if (eventCallbacks.onReconnectFailed) eventCallbacks.onReconnectFailed();
                 }
             }
         }, delay);
     }
 
-    // Handle incoming messages
     function handleMessage(data) {
         try {
             const message = JSON.parse(data);
             if (message.type !== 'PONG') {
-                console.log('[OpenSync] Received:', message.type);
+                // Keep message logging out of the normal path.
             }
 
             switch (message.type) {
                 case 'ROOM_CREATED':
                     roomCode = message.payload.roomCode;
-                    if (eventCallbacks.onRoomCreated) {
-                        eventCallbacks.onRoomCreated(message.payload);
-                    }
+                    if (eventCallbacks.onRoomCreated) eventCallbacks.onRoomCreated(message.payload);
                     break;
 
                 case 'ROOM_JOINED':
                     roomCode = message.payload.roomCode;
-                    if (eventCallbacks.onRoomJoined) {
-                        eventCallbacks.onRoomJoined(message.payload);
-                    }
+                    if (eventCallbacks.onRoomJoined) eventCallbacks.onRoomJoined(message.payload);
                     break;
 
                 case 'ROOM_ERROR':
-                    if (eventCallbacks.onRoomError) {
-                        eventCallbacks.onRoomError(message.payload);
-                    }
+                    if (eventCallbacks.onRoomError) eventCallbacks.onRoomError(message.payload);
                     break;
 
                 case 'SYNC':
-                    if (eventCallbacks.onSync) {
-                        eventCallbacks.onSync(message.payload);
-                    }
+                    if (eventCallbacks.onSync) eventCallbacks.onSync(message.payload);
                     break;
 
                 case 'PLAY':
@@ -234,89 +327,84 @@ const OpenSyncWebSocketClient = (function () {
                     break;
 
                 case 'CHAT':
-                    if (eventCallbacks.onChat) {
-                        eventCallbacks.onChat(message.payload);
-                    }
+                    if (eventCallbacks.onChat) eventCallbacks.onChat(message.payload);
                     break;
 
                 case 'USER_JOINED':
-                    if (eventCallbacks.onUserJoined) {
-                        eventCallbacks.onUserJoined(message.payload);
-                    }
+                    if (eventCallbacks.onUserJoined) eventCallbacks.onUserJoined(message.payload);
                     break;
 
                 case 'USER_LEFT':
-                    if (eventCallbacks.onUserLeft) {
-                        eventCallbacks.onUserLeft(message.payload);
-                    }
+                    if (eventCallbacks.onUserLeft) eventCallbacks.onUserLeft(message.payload);
+                    break;
+
+                case 'HOST_CHANGED':
+                    if (eventCallbacks.onHostChanged) eventCallbacks.onHostChanged(message.payload);
                     break;
 
                 case 'ROOM_STATE':
-                    if (eventCallbacks.onRoomState) {
-                        eventCallbacks.onRoomState(message.payload);
-                    }
+                    if (eventCallbacks.onRoomState) eventCallbacks.onRoomState(message.payload);
                     break;
 
                 case 'SYNC_REQUEST':
-                    if (eventCallbacks.onSyncRequest) {
-                        eventCallbacks.onSyncRequest(message.payload);
-                    }
+                    if (eventCallbacks.onSyncRequest) eventCallbacks.onSyncRequest(message.payload);
                     break;
 
                 case 'URL_CHANGE':
-                    if (eventCallbacks.onUrlChange) {
-                        eventCallbacks.onUrlChange(message.payload);
-                    }
+                    if (eventCallbacks.onUrlChange) eventCallbacks.onUrlChange(message.payload);
+                    break;
+
+                case 'URL_CHANGE_ACCEPTED':
+                    if (eventCallbacks.onUrlChangeAccepted) eventCallbacks.onUrlChangeAccepted(message.payload);
+                    break;
+
+                case 'ACTION_DENIED':
+                    if (eventCallbacks.onActionDenied) eventCallbacks.onActionDenied(message.payload);
                     break;
 
                 case 'FORCE_SYNC':
-                    if (eventCallbacks.onForceSync) {
-                        eventCallbacks.onForceSync(message.payload);
-                    }
+                    if (eventCallbacks.onForceSync) eventCallbacks.onForceSync(message.payload);
                     break;
 
                 case 'ALL_READY':
-                    if (eventCallbacks.onAllReady) {
-                        eventCallbacks.onAllReady(message.payload);
-                    }
+                    if (eventCallbacks.onAllReady) eventCallbacks.onAllReady(message.payload);
                     break;
 
                 case 'WAITING_FOR_OTHERS':
-                    if (eventCallbacks.onWaitingForOthers) {
-                        eventCallbacks.onWaitingForOthers(message.payload);
-                    }
+                    if (eventCallbacks.onWaitingForOthers) eventCallbacks.onWaitingForOthers(message.payload);
                     break;
 
                 case 'PONG':
                     break;
 
                 default:
-                    console.log('[OpenSync] Unknown message type:', message.type);
+                    break;
             }
         } catch (error) {
             console.error('[OpenSync] Failed to parse message:', error);
         }
     }
 
-    // Send message
     function send(type, payload = {}) {
-        if (!isConnected || !ws) {
-            console.warn('[OpenSync] Cannot send, not connected');
+        if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
             return false;
         }
 
-        const message = {
-            type: type,
-            payload: payload,
-            timestamp: Date.now()
-        };
-
-        ws.send(JSON.stringify(message));
-        return true;
+        try {
+            ws.send(JSON.stringify({
+                type,
+                payload,
+                timestamp: Date.now()
+            }));
+            return true;
+        } catch (error) {
+            console.warn('[OpenSync] Failed to send message:', error);
+            return false;
+        }
     }
 
-    function sendUrlChange(url, currentTime = 0) {
-        return send('URL_CHANGE', { roomCode, url, currentTime });
+    function sendUrlChange(url, currentTime = 0, platform = null) {
+        return send('URL_CHANGE', { roomCode, url, currentTime, platform });
     }
 
     function sendVideoReady() {
@@ -329,13 +417,13 @@ const OpenSyncWebSocketClient = (function () {
 
     function createRoom(user, platform = null) {
         username = user || username;
-        return send('CREATE_ROOM', { username, platform });
+        return send('CREATE_ROOM', { username, platform, clientId });
     }
 
     function joinRoom(code, user) {
         roomCode = code;
         username = user || username;
-        return send('JOIN_ROOM', { roomCode: code, username });
+        return send('JOIN_ROOM', { roomCode: code, username, clientId });
     }
 
     function leaveRoom() {
@@ -379,10 +467,12 @@ const OpenSyncWebSocketClient = (function () {
         return send('SYNC_REQUEST', { roomCode });
     }
 
-    function disconnect() {
+    function suspendForNavigation() {
+        // Close without sending LEAVE_ROOM. The server should keep this client
+        // in its reconnect grace period so a navigation/redirect can rejoin and
+        // retain host status.
         intentionalDisconnect = true;
         isReconnecting = false;
-        roomCode = null;
 
         stopKeepalive();
 
@@ -391,13 +481,62 @@ const OpenSyncWebSocketClient = (function () {
             reconnectTimer = null;
         }
 
-        if (ws) {
-            leaveRoom();
-            ws.close();
-            ws = null;
+        const socket = ws;
+        ws = null;
+
+        if (socket) {
+            try {
+                socket.close(1000, 'Navigating');
+            } catch (error) {
+                // Ignore
+            }
         }
 
+        roomCode = null;
         isConnected = false;
+    }
+
+    function disconnect() {
+        intentionalDisconnect = true;
+        isReconnecting = false;
+
+        stopKeepalive();
+
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+
+        const socket = ws;
+        ws = null;
+
+        if (socket) {
+            // Send LEAVE_ROOM while the socket is still open.
+            if (socket.readyState === WebSocket.OPEN && roomCode) {
+                try {
+                    socket.send(JSON.stringify({
+                        type: 'LEAVE_ROOM',
+                        payload: { roomCode },
+                        timestamp: Date.now()
+                    }));
+                } catch (error) {
+                    // Ignore
+                }
+            }
+
+            try {
+                socket.close(1000, 'Client leave');
+            } catch (error) {
+                // Ignore
+            }
+        }
+
+        roomCode = null;
+        isConnected = false;
+    }
+
+    function setClientId(value) {
+        clientId = typeof value === 'string' && value ? value : null;
     }
 
     function getStatus() {
@@ -405,14 +544,17 @@ const OpenSyncWebSocketClient = (function () {
             isConnected,
             roomCode,
             username,
+            clientId,
             serverUrl
         };
     }
 
     return {
         wakeServer,
+        normalizeServerUrl,
         connect,
         disconnect,
+        suspendForNavigation,
         createRoom,
         joinRoom,
         leaveRoom,
@@ -426,6 +568,7 @@ const OpenSyncWebSocketClient = (function () {
         sendVideoReady,
         sendForceSync,
         requestSync,
+        setClientId,
         getStatus
     };
 })();

@@ -9,6 +9,11 @@ const OpenSyncOverlay = (function () {
     let onChatSend = null;
     let onForceSync = null;
     let isOverlayEnabled = true; // Set to false for headless mode
+    let playPrompt = null;
+    let playPromptHandler = null;
+    let pendingSystemMessages = [];
+    let pendingStatus = null;
+    const MAX_CHAT_MESSAGES = 200;
 
     // SVG Icons (xmlns is required for DOMParser to place elements in the correct SVG namespace)
     const SVG_NS = 'xmlns="http://www.w3.org/2000/svg"';
@@ -84,6 +89,11 @@ const OpenSyncOverlay = (function () {
         participants.appendChild(countSpan);
         roomInfo.appendChild(participants);
         statusBar.appendChild(roomInfo);
+
+        const syncStatus = document.createElement('span');
+        syncStatus.className = 'opensync-sync-status';
+        syncStatus.textContent = pendingStatus || 'Syncing';
+        statusBar.appendChild(syncStatus);
         
         // Actions section
         const actionsDiv = document.createElement('div');
@@ -153,6 +163,11 @@ const OpenSyncOverlay = (function () {
         attachEventListeners();
         isVisible = true;
 
+        for (const message of pendingSystemMessages) {
+            addSystemMessage(message);
+        }
+        pendingSystemMessages = [];
+
         console.log('[OpenSync] Overlay created');
     }
 
@@ -200,10 +215,16 @@ const OpenSyncOverlay = (function () {
         if (chatSendBtn && chatInput) {
             chatSendBtn.addEventListener('click', sendMessage);
             chatInput.addEventListener('keypress', (e) => {
+                // Keep typing inside the chat; otherwise the site's global
+                // shortcuts (space to play/pause, F for fullscreen, etc.)
+                // trigger while the user is writing.
+                e.stopPropagation();
                 if (e.key === 'Enter') {
                     sendMessage();
                 }
             });
+            chatInput.addEventListener('keydown', (e) => e.stopPropagation());
+            chatInput.addEventListener('keyup', (e) => e.stopPropagation());
         }
     }
 
@@ -235,6 +256,13 @@ const OpenSyncOverlay = (function () {
         }
     }
 
+    function trimMessages(messagesContainer) {
+        if (!messagesContainer) return;
+        while (messagesContainer.children.length > MAX_CHAT_MESSAGES) {
+            messagesContainer.removeChild(messagesContainer.firstChild);
+        }
+    }
+
     // Add chat message to display
     function addChatMessage(username, text, isOwn = false) {
         console.log(`[OpenSync Chat] ${username}: ${text}`);
@@ -258,6 +286,7 @@ const OpenSyncOverlay = (function () {
         messageEl.appendChild(usernameSpan);
         messageEl.appendChild(textSpan);
         messagesContainer.appendChild(messageEl);
+        trimMessages(messagesContainer);
         messagesContainer.scrollTop = messagesContainer.scrollHeight;
     }
 
@@ -265,7 +294,12 @@ const OpenSyncOverlay = (function () {
     function addSystemMessage(text) {
         console.log(`[OpenSync System]: ${text}`);
 
-        if (!overlayContainer) return;
+        if (!overlayContainer) {
+            if (pendingSystemMessages.length < 20) {
+                pendingSystemMessages.push(text);
+            }
+            return;
+        }
 
         const messagesContainer = overlayContainer.querySelector('.opensync-chat-messages');
         if (!messagesContainer) return;
@@ -293,7 +327,9 @@ const OpenSyncOverlay = (function () {
             const link = document.createElement('a');
             link.href = linkMatch[1];
             link.textContent = linkMatch[2];
-            link.target = '_blank';
+            // Follow in the current tab so the existing room session (which is
+            // scoped to this tab) survives the navigation and can rejoin.
+            link.target = '_self';
             link.style.color = '#4CAF50';
             link.style.textDecoration = 'underline';
             textSpan.appendChild(link);
@@ -307,6 +343,7 @@ const OpenSyncOverlay = (function () {
         
         messageEl.appendChild(textSpan);
         messagesContainer.appendChild(messageEl);
+        trimMessages(messagesContainer);
         messagesContainer.scrollTop = messagesContainer.scrollHeight;
     }
 
@@ -324,6 +361,39 @@ const OpenSyncOverlay = (function () {
     // Update status text
     function updateStatus(status) {
         console.log(`[OpenSync Status]: ${status}`);
+        pendingStatus = status;
+
+        if (!overlayContainer) return;
+        const statusEl = overlayContainer.querySelector('.opensync-sync-status');
+        if (statusEl) {
+            statusEl.textContent = status;
+        }
+    }
+
+    function showPlayPrompt(onClick) {
+        playPromptHandler = onClick;
+
+        if (playPrompt) return;
+
+        playPrompt = document.createElement('button');
+        playPrompt.className = 'opensync-play-prompt';
+        playPrompt.textContent = 'Click to start synced playback';
+        playPrompt.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (playPromptHandler) {
+                playPromptHandler();
+            }
+        });
+
+        document.body.appendChild(playPrompt);
+    }
+
+    function hidePlayPrompt() {
+        if (playPrompt) {
+            playPrompt.remove();
+            playPrompt = null;
+        }
+        playPromptHandler = null;
     }
 
     // Show/hide overlay
@@ -343,6 +413,9 @@ const OpenSyncOverlay = (function () {
 
     // Destroy overlay
     function destroy() {
+        hidePlayPrompt();
+        pendingSystemMessages = [];
+        pendingStatus = null;
         if (overlayContainer) {
             overlayContainer.remove();
             overlayContainer = null;
@@ -355,13 +428,6 @@ const OpenSyncOverlay = (function () {
         return overlayContainer !== null;
     }
 
-    // Utility: escape HTML
-    function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
-    }
-
     return {
         create,
         destroy,
@@ -372,6 +438,8 @@ const OpenSyncOverlay = (function () {
         addChatMessage,
         addSystemMessage,
         setChatVisible,
+        showPlayPrompt,
+        hidePlayPrompt,
         exists
     };
 })();

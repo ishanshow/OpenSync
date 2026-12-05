@@ -114,6 +114,41 @@
   color: var(--text-muted);
 }
 
+.opensync-sync-status {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+
+.opensync-play-prompt {
+  position: fixed;
+  left: 50%;
+  bottom: 36px;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 14px 24px;
+  border: 1px solid var(--border-accent, rgba(20, 184, 166, 0.4));
+  border-radius: 9999px;
+  background: rgba(17, 18, 21, 0.95);
+  color: #f4f4f5;
+  font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55), 0 0 24px rgba(20, 184, 166, 0.3);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: opensync-slideIn 0.25s ease;
+}
+
+.opensync-play-prompt:hover {
+  background: #14b8a6;
+  color: #0a0b0d;
+}
+
 /* Actions */
 .opensync-status-bar .opensync-actions {
   display: flex;

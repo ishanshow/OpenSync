@@ -25,6 +25,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const welcomeSkipBtn = document.getElementById('welcomeSkipBtn');
     const activeUsernameInput = document.getElementById('activeUsernameInput');
     const globalModeHint = document.getElementById('globalModeHint');
+    const syncStatus = document.getElementById('syncStatus');
 
     const ADJECTIVES = [
         'Swift', 'Brave', 'Lucky', 'Cosmic', 'Bright', 'Cool', 'Calm',
@@ -47,10 +48,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     let canUseOpenSync = false;
     let hasContentScript = false;
     let currentRoom = null;
+    let currentRoomConnected = false;
     let activeTabId = null;
     let selectedPlatform = null;
     let currentTabPlatform = null;
     let serverCheckInFlight = false;
+
+    const DEFAULT_SERVER_URL = (typeof OpenSyncProtocol !== 'undefined' && OpenSyncProtocol.DEFAULT_SERVER_URL) ||
+        'wss://opensync.onrender.com';
+
+    const PLATFORM_LABELS = {
+        youtube: 'YouTube',
+        netflix: 'Netflix',
+        primevideo: 'Prime Video',
+        hotstar: 'Hotstar',
+        global: 'Global Mode'
+    };
 
     const PLATFORM_URLS = {
         youtube: 'https://www.youtube.com',
@@ -62,11 +75,52 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // --- Helper functions ---
 
+    function normalizeServerUrl(value) {
+        if (typeof value !== 'string') return null;
+
+        let url = value.trim();
+        if (!url) return null;
+
+        url = url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+
+        if (!/^wss?:\/\//i.test(url) && /^[A-Za-z0-9.-]+(?::\d+)?(?:\/|$)/.test(url)) {
+            url = 'ws://' + url;
+        }
+
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null;
+            return parsed.href.replace(/\/$/, '');
+        } catch (error) {
+            return null;
+        }
+    }
+
     function getHealthUrl() {
-        const wsUrl = serverUrlInput.value || 'wss://opensync.onrender.com';
+        const wsUrl = normalizeServerUrl(serverUrlInput.value) || DEFAULT_SERVER_URL;
         return wsUrl
             .replace(/^wss:\/\//, 'https://')
             .replace(/^ws:\/\//, 'http://') + '/health';
+    }
+
+    function hostMatchesDomain(hostname, domain) {
+        const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+        return host === domain || host.endsWith('.' + domain);
+    }
+
+    function detectPlatformFromHostname(hostname) {
+        if (hostMatchesDomain(hostname, 'youtube.com') ||
+            hostMatchesDomain(hostname, 'youtu.be') ||
+            hostMatchesDomain(hostname, 'youtube-nocookie.com')) {
+            return 'youtube';
+        }
+        if (hostMatchesDomain(hostname, 'netflix.com')) return 'netflix';
+        if (hostMatchesDomain(hostname, 'primevideo.com') ||
+            hostMatchesDomain(hostname, 'amazon.com')) {
+            return 'primevideo';
+        }
+        if (hostMatchesDomain(hostname, 'hotstar.com')) return 'hotstar';
+        return 'global';
     }
 
     function setServerStatus(status) {
@@ -90,6 +144,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     async function checkServerHealth() {
         if (serverCheckInFlight) return;
+
+        const normalized = normalizeServerUrl(serverUrlInput.value);
+        if (!normalized) {
+            setServerStatus('offline');
+            return;
+        }
+
         serverCheckInFlight = true;
         setServerStatus('checking');
 
@@ -105,6 +166,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     async function wakeAndCheck() {
         if (serverCheckInFlight) return;
+
+        const normalized = normalizeServerUrl(serverUrlInput.value);
+        if (!normalized) {
+            setServerStatus('offline');
+            return;
+        }
+
         serverCheckInFlight = true;
         setServerStatus('checking');
 
@@ -144,21 +212,27 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     function updateUI() {
         if (currentRoom) {
-            statusBar.className = 'status-bar status-connected';
-            statusText.textContent = 'Connected to room';
+            statusBar.className = currentRoomConnected
+                ? 'status-bar status-connected'
+                : 'status-bar status-disconnected';
+            statusText.textContent = currentRoomConnected ? 'Connected to room' : 'Room disconnected';
             showSection('activeRoom');
             activeRoomCode.textContent = currentRoom.code;
             participantCount.textContent = currentRoom.participants || 1;
-            activePlatform.textContent = currentRoom.platform || '--';
+            activePlatform.textContent = PLATFORM_LABELS[currentRoom.platform] || currentRoom.platform || '--';
             activeUsernameInput.value = document.getElementById('usernameInput').value;
+
+            if (syncStatus) {
+                syncStatus.textContent = currentRoomConnected ? 'In room' : 'Offline';
+            }
         } else if (hasContentScript) {
             statusBar.className = 'status-bar status-ready';
             statusText.textContent = 'Ready to sync';
             showSection('room');
         } else {
             statusBar.className = 'status-bar status-disconnected';
-            statusText.textContent = 'Navigate to a website to create a room';
-            showSection('room');
+            statusText.textContent = 'Open a website to create or join a room';
+            showSection('notConnected');
         }
     }
 
@@ -262,9 +336,16 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (globalModeHint) globalModeHint.style.display = 'none';
 
                 if (selectedPlatform !== currentTabPlatform && PLATFORM_URLS[selectedPlatform] && activeTabId) {
-                    browser.tabs.update(activeTabId, { url: PLATFORM_URLS[selectedPlatform] });
-                    currentTabPlatform = selectedPlatform;
-                    hasContentScript = true;
+                    const label = PLATFORM_LABELS[selectedPlatform] || selectedPlatform;
+                    const shouldOpen = window.confirm(
+                        `Open ${label} in this tab? Your current page will be replaced.`
+                    );
+
+                    if (shouldOpen) {
+                        browser.tabs.update(activeTabId, { url: PLATFORM_URLS[selectedPlatform] });
+                        currentTabPlatform = selectedPlatform;
+                        hasContentScript = true;
+                    }
                 }
             }
         });
@@ -302,8 +383,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     code: response.roomCode,
                     participants: 1,
                     isHost: true,
-                    platform: isGlobalMode ? 'Global' : selectedPlatform
+                    platform: response.platform || (isGlobalMode ? 'global' : selectedPlatform),
+                    tabId: activeTabId
                 };
+                currentRoomConnected = true;
 
                 await browser.runtime.sendMessage({
                     type: 'SET_ROOM',
@@ -359,9 +442,11 @@ document.addEventListener('DOMContentLoaded', async () => {
                 currentRoom = {
                     code: code,
                     participants: response.participants || 2,
-                    isHost: false,
-                    platform: response.platform || 'unknown'
+                    isHost: response.isHost === true,
+                    platform: response.platform || 'unknown',
+                    tabId: activeTabId
                 };
+                currentRoomConnected = true;
 
                 await browser.runtime.sendMessage({
                     type: 'SET_ROOM',
@@ -390,11 +475,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     leaveRoomBtn.addEventListener('click', async () => {
         currentRoom = null;
+        currentRoomConnected = false;
         updateUI();
 
         // Clean up everything directly from the popup (don't rely on background staying alive)
         broadcastLeaveToTabs();
-        browser.storage.local.remove(['currentRoom', 'opensync_room', 'opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']).catch(() => {});
+        browser.storage.local.remove(['currentRoom', 'opensync_room']).catch(() => {});
         try { await browser.runtime.sendMessage({ type: 'LEAVE_ROOM' }); } catch (e) { }
     });
 
@@ -406,11 +492,28 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
-    serverUrlInput.addEventListener('change', () => {
-        browser.runtime.sendMessage({
-            type: 'UPDATE_SERVER_URL',
-            serverUrl: serverUrlInput.value
-        });
+    serverUrlInput.addEventListener('change', async () => {
+        const normalized = normalizeServerUrl(serverUrlInput.value);
+        if (!normalized) {
+            showError('Server URL must start with ws:// or wss://');
+            serverUrlInput.value = DEFAULT_SERVER_URL;
+            return;
+        }
+
+        serverUrlInput.value = normalized;
+
+        try {
+            const result = await browser.runtime.sendMessage({
+                type: 'UPDATE_SERVER_URL',
+                serverUrl: normalized
+            });
+            if (result && result.success && result.serverUrl) {
+                serverUrlInput.value = result.serverUrl;
+            }
+        } catch (error) {
+            // The popup may be closing.
+        }
+
         checkServerHealth();
     });
 
@@ -429,13 +532,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (message.type === 'PARTICIPANT_UPDATE') {
                 if (currentRoom) {
                     currentRoom.participants = message.count;
+                    currentRoomConnected = true;
                     participantCount.textContent = message.count;
                     browser.runtime.sendMessage({ type: 'SET_ROOM', room: currentRoom }).catch(() => {});
                 }
             } else if (message.type === 'ROOM_DISCONNECTED') {
-                currentRoom = null;
-                browser.storage.local.remove(['currentRoom', 'opensync_room']).catch(() => {});
-                browser.runtime.sendMessage({ type: 'LEAVE_ROOM' }).catch(() => {});
+                currentRoomConnected = false;
                 updateUI();
             }
         } catch (e) {
@@ -453,7 +555,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
             const storedData = await browser.storage.local.get(['username', 'serverUrl', 'onboardingComplete']);
 
-            serverUrlInput.value = state.serverUrl || storedData.serverUrl || 'wss://opensync.onrender.com';
+            serverUrlInput.value = normalizeServerUrl(state.serverUrl || storedData.serverUrl) || DEFAULT_SERVER_URL;
             onboardingComplete = !!storedData.onboardingComplete;
 
             const usernameInput = document.getElementById('usernameInput');
@@ -490,19 +592,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (isValidPage && tabInfo.url) {
                 try {
                     const url = new URL(tabInfo.url);
-                    const hostname = url.hostname.toLowerCase();
-
-                    if (hostname.includes('youtube') || hostname.includes('youtu.be')) {
-                        selectedPlatform = 'youtube';
-                    } else if (hostname.includes('netflix')) {
-                        selectedPlatform = 'netflix';
-                    } else if (hostname.includes('primevideo') || hostname.includes('amazon')) {
-                        selectedPlatform = 'primevideo';
-                    } else if (hostname.includes('hotstar')) {
-                        selectedPlatform = 'hotstar';
-                    } else {
-                        selectedPlatform = 'global';
-                    }
+                    selectedPlatform = detectPlatformFromHostname(url.hostname);
                 } catch (e) {
                     selectedPlatform = 'global';
                 }
@@ -525,17 +615,27 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
             }
 
-            if (state.currentRoom) {
+            const roomData = await browser.storage.local.get('opensync_room');
+            const storedRoom = roomData.opensync_room && roomData.opensync_room.roomCode
+                ? roomData.opensync_room
+                : null;
+
+            if (storedRoom) {
+                currentRoom = {
+                    code: storedRoom.roomCode,
+                    participants: storedRoom.participants || 1,
+                    isHost: storedRoom.isHost === true,
+                    platform: storedRoom.platform || 'unknown',
+                    tabId: storedRoom.tabId
+                };
+            } else if (state.currentRoom) {
                 currentRoom = state.currentRoom;
-            } else {
-                const roomData = await browser.storage.local.get('opensync_room');
-                if (roomData.opensync_room && roomData.opensync_room.roomCode) {
-                    currentRoom = {
-                        code: roomData.opensync_room.roomCode,
-                        participants: roomData.opensync_room.participantCount || 1,
-                        platform: roomData.opensync_room.platform || '--'
-                    };
-                }
+            }
+
+            if (currentRoom) {
+                currentRoomConnected = await checkLiveRoom(currentRoom);
+                updateUI();
+                return;
             }
 
             console.log('[OpenSync Popup] Init:', { canUseOpenSync, hasContentScript, activeTabId, currentRoom, selectedPlatform });
@@ -543,6 +643,31 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (error) {
             console.error('[OpenSync Popup] Init error:', error);
             updateUI();
+        }
+    }
+
+    async function checkLiveRoom(room) {
+        if (!room || room.tabId == null) return false;
+
+        try {
+            const status = await Promise.race([
+                browser.tabs.sendMessage(room.tabId, { type: 'GET_SESSION_STATUS' }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Status timeout')), 1500))
+            ]);
+            if (!status || !status.connected || status.roomCode !== room.code) return false;
+
+            currentRoom.participants = status.participants || currentRoom.participants || 1;
+            currentRoom.isHost = status.isHost === true;
+            currentRoom.platform = status.platform || currentRoom.platform;
+            currentRoom.tabId = room.tabId;
+
+            browser.runtime.sendMessage({ type: 'SET_ROOM', room: currentRoom }).catch(() => {});
+            return true;
+        } catch (error) {
+            // The room tab may be loading, discarded, or closed. Keep the room
+            // visible but clearly marked offline; never silently claim sync is
+            // active when the content script cannot confirm it.
+            return false;
         }
     }
 });

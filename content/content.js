@@ -32,6 +32,15 @@
     let isConnected = false;
     let isHost = false;
     let roomCode = null;
+    let roomPlatform = null;
+    let clientId = null;
+    let participantId = null;
+    let tabId = null;
+    let lastPlaybackBlockedAt = 0;
+    let pendingJoinRequest = null;
+    let heartbeatTimer = null;
+    let connectAttemptId = 0;
+    let lastAllReadyAt = 0;
     const _ADJ = ['Swift','Brave','Lucky','Cosmic','Bright','Cool','Calm','Happy','Zen','Bold','Chill','Witty','Vivid','Slick','Keen','Nifty','Snowy','Sunny','Misty','Lazy'];
     const _NOUN = ['Panda','Fox','Wolf','Hawk','Bear','Tiger','Eagle','Otter','Lynx','Raven','Koala','Falcon','Owl','Moose','Puma','Whale','Cobra','Bison','Heron','Mango'];
     function _friendlyName() { return _ADJ[Math.floor(Math.random()*_ADJ.length)] + _NOUN[Math.floor(Math.random()*_NOUN.length)]; }
@@ -39,14 +48,52 @@
     let serverUrl = OpenSyncProtocol.DEFAULT_SERVER_URL;
     let participantCount = 1;
     let currentPlatform = null; // Platform type: 'netflix', 'primevideo', 'hotstar'
+    let roomVideoUrl = null; // URL of the content the room is synchronized to
+
+    // Per-tab identity comes from the background script, not sessionStorage:
+    // sessionStorage is copied into duplicated tabs and links opened with an
+    // opener, which caused two tabs to fight over the same room session.
+    const identityReady = isMainFrame && typeof browser !== 'undefined'
+        ? browser.runtime.sendMessage({ type: 'GET_TAB_ID' })
+            .then((identity) => {
+                tabId = identity && identity.tabId != null ? identity.tabId : null;
+                if (identity && identity.clientId) clientId = identity.clientId;
+            })
+            .catch(() => {
+                tabId = null;
+            })
+        : Promise.resolve();
+
+    if (!clientId) {
+        try {
+            clientId = 'local_' + crypto.randomUUID();
+        } catch (e) {
+            clientId = 'local_' + Date.now() + '_' + Math.random().toString(36).substring(2, 12);
+        }
+    }
+
+    function redirectStorageKey(name) {
+        return tabId != null ? `opensync_${name}_tab_${tabId}` : `opensync_${name}`;
+    }
+
+    function redirectArtifactKeys() {
+        return [
+            redirectStorageKey('redirect'),
+            redirectStorageKey('just_switched_url'),
+            redirectStorageKey('sync_time')
+        ];
+    }
+
+    async function clearRedirectArtifacts() {
+        await browser.storage.local.remove(redirectArtifactKeys()).catch(() => {});
+    }
 
     // Throttle sync updates
-    let lastSyncTime = 0;
     let lastPlayingState = null; // Track last known state to prevent redundant events
     let lastLocalActionTime = 0; // Track last local interaction to ignore incoming stale updates
     let isLocallyBuffering = false; // Track if we are buffering due to local action
-    const SYNC_INTERVAL = 500; // 500ms minimum between syncs
     const IGNORE_INCOMING_MS = 2000; // Ignore remote updates for 2s after local action
+    const HEARTBEAT_INTERVAL = 8000;
     let lastKnownUrl = window.location.href; // Track URL for navigation sync
     let lastKnownContentId = null; // Track content ID to prevent infinite loops
     let isNavigation = false;
@@ -55,6 +102,7 @@
     let isGlobalMode = false; // Whether Global Mode is active
     let iframeVideoSource = null; // Reference to iframe window containing video
     let iframeVideoFrameId = null; // URL/ID of iframe with video
+    let iframeVideoScore = -1;
     let hasLocalVideo = false; // Whether main frame has a video
 
     // Redirect/Navigation state - prevents race conditions during URL changes
@@ -67,14 +115,35 @@
     let isWaitingForAllReady = false; // True when waiting for all users to be ready
     let pendingSyncTime = 0; // Time to sync to when all are ready
 
-    // Tab-specific session ID - isolates sync to the tab that joined the room
-    // This prevents other tabs from hijacking the sync session
-    let tabSessionId = sessionStorage.getItem('opensync_tab_session_id');
-    if (!tabSessionId) {
-        tabSessionId = 'tab_' + Date.now() + '_' + Math.random().toString(36).substring(2, 10);
-        sessionStorage.setItem('opensync_tab_session_id', tabSessionId);
+    function isKnownChildFrame(source) {
+        try {
+            return source != null && source !== window && Array.from(window.frames).includes(source);
+        } catch (error) {
+            return false;
+        }
     }
-    console.log('[OpenSync] Tab session ID:', tabSessionId);
+
+    function iframeCandidateScore(state) {
+        if (!state) return -1;
+
+        const width = Number(state.videoWidth) || 0;
+        const height = Number(state.videoHeight) || 0;
+        const area = width * height;
+        const duration = Number(state.duration) || 0;
+
+        if (area < 200 * 100) return -1;
+
+        // Wait until metadata has loaded. This filters most short ad/preview
+        // videos, and the iframe re-announces itself after loadedmetadata.
+        if (!duration || duration < 30) return -1;
+
+        let score = area;
+        if (duration > 60) score += 30000;
+        if (duration > 300) score += 30000;
+        if (state.isPlaying) score += 5000;
+
+        return score;
+    }
 
     // ============================================
     // GLOBAL MODE: Cross-Frame Video Communication
@@ -94,76 +163,119 @@
     window.addEventListener('message', handleBridgeMessage);
     
     function handleBridgeMessage(event) {
-        // Only process messages from the page-level bridge
-        if (event.data?.source !== 'OPENSYNC_BRIDGE') return;
-        if (event.data.type !== 'VIDEO_EVENT') return;
-        
-        const { event: videoEvent, payload } = event.data;
-        
-        if (!isConnected || !payload) return;
-        
+        // A page bridge always posts to its own window. Rejecting messages from
+        // other windows stops cross-origin ad iframes from injecting fake
+        // playback events into the room.
+        if (event.source !== window) return;
+
+        const data = event.data || {};
+        if (data.source !== 'OPENSYNC_BRIDGE') return;
+
+        if (data.type === 'READY') {
+            if (window.OpenSyncPlatformControllers && data.platform) {
+                window.OpenSyncPlatformControllers.markBridgeReady(data.platform);
+            }
+            return;
+        }
+
+        if (data.type !== 'VIDEO_EVENT') return;
+
+        const { event: videoEvent, payload } = data;
+
+        if (!isConnected || !payload || !onRoomVideoPage()) return;
+        if (typeof payload.currentTime !== 'number' || !Number.isFinite(payload.currentTime)) return;
+
         // Don't broadcast video events if we're navigating, redirect is pending, or waiting for all ready
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
             console.log('[OpenSync] Skipping bridge event broadcast (navigation/loading in progress)');
             return;
         }
-        
-        console.log('[OpenSync] Bridge VIDEO_EVENT:', videoEvent, 'at', payload.currentTime?.toFixed(2));
-        
+
+        console.log('[OpenSync] Bridge VIDEO_EVENT:', videoEvent, 'at', payload.currentTime.toFixed(2));
+
         lastLocalActionTime = Date.now();
-        
+
         switch (videoEvent) {
             case 'play':
             case 'playing':
                 if (lastPlayingState === true) return;
                 lastPlayingState = true;
-                console.log('[OpenSync] Bridge PLAY at', payload.currentTime?.toFixed(2));
+                console.log('[OpenSync] Bridge PLAY at', payload.currentTime.toFixed(2));
                 OpenSyncWebSocketClient.sendPlay(payload.currentTime);
                 break;
-                
+
             case 'pause':
                 if (lastPlayingState === false) return;
                 lastPlayingState = false;
-                console.log('[OpenSync] Bridge PAUSE at', payload.currentTime?.toFixed(2));
+                console.log('[OpenSync] Bridge PAUSE at', payload.currentTime.toFixed(2));
                 OpenSyncWebSocketClient.sendPause(payload.currentTime);
                 break;
-                
+
             case 'seek':
                 const effectiveIsPlaying = payload.isPlaying || (lastPlayingState === true);
-                console.log('[OpenSync] Bridge SEEK to', payload.currentTime?.toFixed(2), 'isPlaying:', effectiveIsPlaying);
+                console.log('[OpenSync] Bridge SEEK to', payload.currentTime.toFixed(2), 'isPlaying:', effectiveIsPlaying);
                 OpenSyncWebSocketClient.sendSeek(payload.currentTime, effectiveIsPlaying);
                 break;
         }
     }
 
     function handleIframeMessage(event) {
-        // Only process messages from child frames with our protocol
+        // Only process messages from actual child frames with our protocol.
         if (event.data?.source !== 'OPENSYNC_IFRAME') return;
+        if (!isKnownChildFrame(event.source)) return;
+        if (event.source !== iframeVideoSource &&
+            (event.data.type === 'VIDEO_EVENT' || event.data.type === 'STATE_RESPONSE')) {
+            return;
+        }
 
         const { type, frameId, state, event: videoEvent } = event.data;
 
         switch (type) {
-            case 'VIDEO_FOUND':
-                console.log('[OpenSync] VIDEO_FOUND from iframe:', frameId);
+            case 'VIDEO_FOUND': {
+                const score = iframeCandidateScore(state);
+                console.log('[OpenSync] VIDEO_FOUND from iframe:', frameId, 'score:', score);
+
+                if (score < 0) return;
+
+                // A real video in the main frame is always preferred over a
+                // random embedded/iframe video.
+                if (hasLocalVideo || OpenSyncVideoController.isAvailable()) {
+                    return;
+                }
+
+                // Keep the existing candidate unless the new one is clearly
+                // better (larger video / longer content).
+                if (iframeVideoSource && score <= iframeVideoScore + 20000) {
+                    return;
+                }
+
                 iframeVideoSource = event.source;
                 iframeVideoFrameId = frameId;
-                
-                // If we're in Global Mode and connected, this is good news
+                iframeVideoScore = score;
+
                 if (isGlobalMode && isMainFrame) {
                     OpenSyncOverlay.addSystemMessage('Video detected in embedded player');
                 }
-                
-                // If we don't have a local video, automatically use iframe video
+
                 if (!hasLocalVideo && !OpenSyncVideoController.isAvailable()) {
                     console.log('[OpenSync] No local video, using iframe video for sync');
                     isGlobalMode = true;
+                }
+                break;
+            }
+
+            case 'PLAYBACK_BLOCKED':
+                // The iframe cannot be user-activated from the parent window.
+                if (event.source === iframeVideoSource && isMainFrame) {
+                    OpenSyncOverlay.addSystemMessage('Autoplay was blocked. Click play in the embedded player.');
                 }
                 break;
 
             case 'VIDEO_EVENT':
                 // Relay iframe video events to the sync server
                 if (!isConnected || !isGlobalMode) return;
-                
+                if (event.source !== iframeVideoSource) return;
+
                 console.log('[OpenSync] VIDEO_EVENT from iframe:', videoEvent, state?.currentTime?.toFixed(2));
                 handleIframeVideoEvent(videoEvent, state);
                 break;
@@ -171,8 +283,7 @@
             case 'STATE_RESPONSE':
                 // Handle state response from iframe (for sync requests)
                 console.log('[OpenSync] STATE_RESPONSE from iframe:', state);
-                if (state && isConnected) {
-                    // Use this state for sync responses
+                if (event.source === iframeVideoSource && state && isConnected) {
                     handleIframeStateResponse(state);
                 }
                 break;
@@ -181,7 +292,8 @@
 
     // Handle video events forwarded from iframe
     function handleIframeVideoEvent(eventType, state) {
-        if (!isConnected || !state) return;
+        if (!isConnected || !state || !onRoomVideoPage()) return;
+        if (typeof state.currentTime !== 'number' || !Number.isFinite(state.currentTime)) return;
         
         // Don't broadcast video events if we're navigating, redirect is pending, or waiting for all ready
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
@@ -288,6 +400,9 @@
                         const pathId = pathname.split('/')[1];
                         if (pathId) return `yt:${pathId}`;
                     }
+                    // YouTube Shorts
+                    const shortsMatch = pathname.match(/^\/shorts\/([\w-]+)/);
+                    if (shortsMatch) return `yt:${shortsMatch[1]}`;
                     return null;
 
                 case 'netflix':
@@ -356,6 +471,10 @@
     async function init() {
         if (isInitialized) return;
 
+        await identityReady;
+        OpenSyncWebSocketClient.setClientId(clientId);
+        console.log('[OpenSync] Tab identity:', { tabId });
+
         console.log(`[OpenSync] Initializing video controller in ${frameInfo}...`);
 
         // Check if we have a video element
@@ -365,8 +484,11 @@
             onPause: handleLocalPause,
             onSeek: handleLocalSeek,
             onBuffer: handleLocalBuffer,
-            onPlaying: handleLocalPlaying
+            onPlaying: handleLocalPlaying,
+            onPlaybackBlocked: handlePlaybackBlocked
         }, currentPlatform);
+
+        hasLocalVideo = hasVideo;
 
         if (hasVideo || isMainFrame) {
             if (hasVideo) {
@@ -379,178 +501,221 @@
             lastKnownContentId = getContentIdFromUrl(window.location.href, currentPlatform);
             console.log('[OpenSync] Initial content ID:', lastKnownContentId);
 
-            // Auto-detect navigation (SPA)
-            setInterval(checkUrl, 1000);
+            // Auto-detect navigation (SPA) in the main frame only.
+            if (isMainFrame) {
+                setInterval(checkUrl, 1000);
+
+                if (!heartbeatTimer) {
+                    heartbeatTimer = setInterval(sendHeartbeatSync, HEARTBEAT_INTERVAL);
+                }
+            }
 
             isInitialized = true;
 
-            // Check for existing session and reconnect using browser.storage.local
-            // This persists across origins (critical for cross-site redirects)
             if (isMainFrame) {
-                try {
-                    const stored = await browser.storage.local.get(['opensync_room', 'opensync_redirect', 'opensync_just_switched_url']);
-                    
-                    // opensync_redirect stores a timestamp (or legacy `true`).
-                    // Treat as stale if > 30s old -- handles browser-close-and-reopen.
-                    const redirectTimestamp = stored.opensync_redirect;
-                    const isRedirectFresh = typeof redirectTimestamp === 'number'
-                        ? (Date.now() - redirectTimestamp < 30000)
-                        : redirectTimestamp === true;
-                    const isRedirectingForSync = !!redirectTimestamp && isRedirectFresh;
-                    
-                    // Clear the flag IMMEDIATELY so no other tab / future page load picks it up.
-                    // This is critical: browser.storage.local persists across browser restarts.
-                    if (redirectTimestamp) {
-                        await browser.storage.local.remove(['opensync_redirect']);
-                    }
-                    
-                    // If there's no active room, wipe any leftover redirect artifacts
-                    if (!stored.opensync_room && (redirectTimestamp || stored.opensync_just_switched_url)) {
-                        console.log('[OpenSync] No active room, cleaning up stale redirect flags');
-                        await browser.storage.local.remove(['opensync_just_switched_url', 'opensync_sync_time']);
-                    }
-                    
-                    if (isRedirectingForSync) {
-                        console.log('[OpenSync] Loaded via sync redirect, adhering to room.');
-                        isNavigation = false;
-                        isReconnectingAfterRedirect = true;
-                        
-                        if (stored.opensync_room) {
-                            stored.opensync_room.tabSessionId = tabSessionId;
-                            await browser.storage.local.set({ opensync_room: stored.opensync_room });
-                            console.log('[OpenSync] Updated tab session ID after redirect');
-                        }
-                    }
-                    
-                    if (stored.opensync_room) {
-                        const data = stored.opensync_room;
-                        
-                        // Check if this tab should reconnect:
-                        // 1. If we just redirected for sync (cross-origin navigation) - YES
-                        // 2. If our tab session ID matches the stored one - YES (same tab, maybe refreshed)
-                        // 3. Otherwise - NO (different tab, don't hijack the session)
-                        const shouldReconnect = isRedirectingForSync || 
-                                               (data.tabSessionId && data.tabSessionId === tabSessionId);
-                        
-                        if (!shouldReconnect) {
-                            console.log('[OpenSync] Found session but it belongs to a different tab, skipping reconnect');
-                            console.log('[OpenSync] Stored tab ID:', data.tabSessionId, '| Our tab ID:', tabSessionId);
-                            return; // Don't reconnect - this is a different tab
-                        }
-                        
-                        console.log('[OpenSync] Found session token, reconnecting:', data.roomCode);
-
-                        serverUrl = data.serverUrl || serverUrl;
-                        username = data.username || username;
-                        
-                        // Set platform from stored data and initialize bridge
-                        if (data.platform) {
-                            currentPlatform = data.platform;
-                            OpenSyncVideoController.setPlatform(currentPlatform);
-                            
-                            // Set Global Mode flag if platform is 'global'
-                            if (currentPlatform === 'global') {
-                                isGlobalMode = true;
-                                console.log('[OpenSync] Global Mode enabled from stored session');
-                            }
-                        }
-
-                        const connected = await connectToServer(serverUrl);
-                        if (connected) {
-                            console.log('[OpenSync] Rejoining room:', data.roomCode);
-                            OpenSyncWebSocketClient.joinRoom(data.roomCode, username);
-
-                            // Wait for room join confirmation
-                            let waitedForJoin = 0;
-                            while (!roomCode && waitedForJoin < 3000) {
-                                await new Promise(resolve => setTimeout(resolve, 100));
-                                waitedForJoin += 100;
-                            }
-
-                            // Update background storage with rejoined room state
-                            if (roomCode) {
-                                try {
-                                    browser.runtime.sendMessage({
-                                        type: 'SET_ROOM',
-                                        room: {
-                                            code: roomCode,
-                                            participants: participantCount,
-                                            isHost: isHost,
-                                            platform: currentPlatform
-                                        }
-                                    }).catch(() => { });
-                                    console.log('[OpenSync] Background storage updated after rejoin');
-                                } catch (e) { }
-                            } else {
-                                // Failed to rejoin - clear stale session data
-                                console.log('[OpenSync] Failed to rejoin room, clearing session');
-                                await browser.storage.local.remove(['opensync_room', 'opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']);
-                                try {
-                                    browser.runtime.sendMessage({ type: 'LEAVE_ROOM' }).catch(() => { });
-                                } catch (e) { }
-                            }
-
-                            // If we just redirected (auto-followed), wait for video to load then signal ready
-                            if (stored.opensync_just_switched_url) {
-                                await browser.storage.local.remove(['opensync_just_switched_url', 'opensync_sync_time']);
-                                
-                                console.log('[OpenSync] Detected redirect, waiting for video to load...');
-                                
-                                // Set waiting flag - we're waiting for ALL_READY
-                                isWaitingForAllReady = true;
-                                
-                                if (isMainFrame) {
-                                    OpenSyncOverlay.updateStatus('Loading...');
-                                    OpenSyncOverlay.addSystemMessage('Video loading...');
-                                }
-                                
-                                // Wait for video to be ready, then send VIDEO_READY signal
-                                // Server will send ALL_READY when everyone is ready
-                                const delay = (currentPlatform === 'netflix' || currentPlatform === 'primevideo' || currentPlatform === 'hotstar') ? 4000 : 2000;
-                                
-                                setTimeout(async () => {
-                                    // Check if video element exists and is ready
-                                    const video = document.querySelector('video');
-                                    if (video) {
-                                        // Wait for video to have enough data
-                                        const checkVideoReady = () => {
-                                            if (video.readyState >= 2) { // HAVE_CURRENT_DATA or better
-                                                console.log('[OpenSync] Video ready after redirect, signaling server');
-                                                sendVideoReadySignal();
-                                            } else {
-                                                console.log('[OpenSync] Video not ready yet, waiting... readyState:', video.readyState);
-                                                setTimeout(checkVideoReady, 500);
-                                            }
-                                        };
-                                        checkVideoReady();
-                                    } else {
-                                        // No video yet, still send ready signal
-                                        console.log('[OpenSync] No video element found, sending ready signal anyway');
-                                        sendVideoReadySignal();
-                                    }
-                                }, delay);
-                            }
-                        } else {
-                            // Connection failed - clear stale session data
-                            console.log('[OpenSync] Failed to reconnect to server, clearing session');
-                            await browser.storage.local.remove(['opensync_room', 'opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']);
-                            try {
-                                browser.runtime.sendMessage({ type: 'LEAVE_ROOM' }).catch(() => { });
-                            } catch (e) { }
-                        }
-                    }
-                } catch (e) {
-                    console.error('[OpenSync] Auto-join error:', e);
-                }
+                await restoreStoredSession();
             }
         } else {
             console.log(`[OpenSync] No video yet in ${frameInfo}, controller will keep looking...`);
         }
     }
 
+    async function restoreStoredSession() {
+        try {
+            const redirectKey = redirectStorageKey('redirect');
+            const justSwitchedKey = redirectStorageKey('just_switched_url');
+            const syncTimeKey = redirectStorageKey('sync_time');
+
+            const stored = await browser.storage.local.get([
+                'opensync_room',
+                redirectKey,
+                justSwitchedKey,
+                syncTimeKey
+            ]);
+
+            const redirectTimestamp = stored[redirectKey];
+            const isRedirectFresh = typeof redirectTimestamp === 'number'
+                ? (Date.now() - redirectTimestamp < 30000)
+                : redirectTimestamp === true;
+            const isRedirectingForSync = !!redirectTimestamp && isRedirectFresh;
+
+            // Consume only this tab's redirect marker.
+            if (redirectTimestamp) {
+                await browser.storage.local.remove([redirectKey]);
+            }
+
+            const roomData = stored.opensync_room;
+
+            if (!roomData) {
+                if (redirectTimestamp || stored[justSwitchedKey]) {
+                    await browser.storage.local.remove([justSwitchedKey, syncTimeKey]);
+                }
+                return;
+            }
+
+            const roomAge = Date.now() - (roomData.savedAt || 0);
+            if (roomData.savedAt && roomAge > 6 * 60 * 60 * 1000) {
+                console.log('[OpenSync] Stored room session is stale, clearing');
+                await browser.storage.local.remove(['opensync_room', ...redirectArtifactKeys()]);
+                return;
+            }
+
+            // A normal load must belong to the same background-identified tab.
+            // A fresh sync redirect is allowed to claim the session because it
+            // is the same browsing context navigating cross-origin.
+            const ownerMatches = roomData.tabId != null && roomData.tabId === tabId;
+            const legacyRedirectClaim = isRedirectingForSync && !roomData.tabId;
+
+            if (!ownerMatches && !legacyRedirectClaim && !isRedirectingForSync) {
+                console.log('[OpenSync] Stored session belongs to a different tab, skipping reconnect');
+                return;
+            }
+
+            if (isRedirectingForSync) {
+                console.log('[OpenSync] Loaded via sync redirect, adhering to room.');
+                isNavigation = false;
+                isReconnectingAfterRedirect = true;
+
+                roomData.tabId = tabId;
+                if (!roomData.clientId) roomData.clientId = clientId;
+                roomData.savedAt = Date.now();
+                roomData.lastUrl = window.location.href;
+                await browser.storage.local.set({ opensync_room: roomData });
+            } else if (roomData.tabId !== tabId) {
+                roomData.tabId = tabId;
+                if (!roomData.clientId) roomData.clientId = clientId;
+                roomData.savedAt = Date.now();
+                await browser.storage.local.set({ opensync_room: roomData });
+            }
+
+            // Detect a deliberate in-tab navigation (including a full reload to
+            // another video) before joining. This is the case that used to snap
+            // users back to the room's old URL.
+            if (!isRedirectingForSync && roomData.lastUrl &&
+                !isSameContent(roomData.lastUrl, window.location.href, currentPlatform)) {
+                console.log('[OpenSync] Detected local navigation, will update the room URL');
+                isNavigation = true;
+            }
+
+            console.log('[OpenSync] Found session token, reconnecting:', roomData.roomCode);
+
+            serverUrl = roomData.serverUrl || serverUrl;
+            username = roomData.username || username;
+
+            // Keep the client identity that owns the server-side session. The
+            // background tab identity is only an ownership guard for the tab.
+            clientId = roomData.clientId || clientId;
+            OpenSyncWebSocketClient.setClientId(clientId);
+
+            roomPlatform = roomData.platform || null;
+
+            // The room's platform is authoritative for the session. Global Mode
+            // is site-agnostic; other platforms only apply when the current page
+            // actually matches, so a cross-platform redirect does not load the
+            // source site's bridge on the target page.
+            if (roomPlatform === 'global') {
+                currentPlatform = 'global';
+                isGlobalMode = true;
+                OpenSyncVideoController.setPlatform(currentPlatform);
+            } else if (roomPlatform && (!currentPlatform || currentPlatform === roomPlatform)) {
+                currentPlatform = roomPlatform;
+                OpenSyncVideoController.setPlatform(currentPlatform);
+            }
+
+            const connected = await connectToServer(serverUrl);
+            if (!connected) {
+                console.log('[OpenSync] Failed to reconnect to server, clearing session');
+                await browser.storage.local.remove(['opensync_room', ...redirectArtifactKeys()]);
+                try {
+                    browser.runtime.sendMessage({ type: 'ROOM_DISCONNECTED' }).catch(() => {});
+                } catch (e) {}
+                return;
+            }
+
+            console.log('[OpenSync] Rejoining room:', roomData.roomCode);
+            OpenSyncWebSocketClient.joinRoom(roomData.roomCode, username);
+
+            let waitedForJoin = 0;
+            while (!roomCode && waitedForJoin < 3000) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                waitedForJoin += 100;
+            }
+
+            if (roomCode) {
+                try {
+                    browser.runtime.sendMessage({
+                        type: 'SET_ROOM',
+                        room: {
+                            code: roomCode,
+                            participants: participantCount,
+                            isHost: isHost,
+                            platform: roomPlatform || currentPlatform,
+                            tabId
+                        }
+                    }).catch(() => {});
+                } catch (e) {}
+
+                if (stored[justSwitchedKey]) {
+                    await browser.storage.local.remove([justSwitchedKey, syncTimeKey]);
+                    console.log('[OpenSync] Detected redirect, waiting for video to load...');
+
+                    if (!lastAllReadyAt || Date.now() - lastAllReadyAt > 5000) {
+                        isWaitingForAllReady = true;
+
+                        if (isMainFrame) {
+                            OpenSyncOverlay.updateStatus('Loading...');
+                            OpenSyncOverlay.addSystemMessage('Video loading...');
+                        }
+
+                        scheduleVideoReadySignal();
+                    }
+                } else if (stored[justSwitchedKey] === undefined && isRedirectingForSync) {
+                    // Older redirect artifacts used global keys. Clear them too.
+                    await browser.storage.local.remove(['opensync_just_switched_url', 'opensync_sync_time']);
+                }
+
+                // The redirect completed. Reset the per-origin loop guard so a
+                // later host-driven video change can redirect this tab again.
+                try { sessionStorage.removeItem('opensync_redirect_count'); } catch (error) {}
+            } else {
+                console.log('[OpenSync] Failed to rejoin room, clearing session');
+                await browser.storage.local.remove(['opensync_room', ...redirectArtifactKeys()]);
+                try {
+                    browser.runtime.sendMessage({ type: 'ROOM_DISCONNECTED' }).catch(() => {});
+                } catch (e) {}
+            }
+        } catch (error) {
+            console.error('[OpenSync] Session restore error:', error);
+        }
+    }
+
+    function scheduleVideoReadySignal(delayMs = null) {
+        const delay = delayMs != null
+            ? delayMs
+            : ((currentPlatform === 'netflix' || currentPlatform === 'primevideo' || currentPlatform === 'hotstar') ? 4000 : 2000);
+
+        setTimeout(() => {
+            const video = document.querySelector('video');
+            if (!video) {
+                sendVideoReadySignal();
+                return;
+            }
+
+            const checkVideoReady = () => {
+                if (video.readyState >= 2) {
+                    sendVideoReadySignal();
+                } else {
+                    setTimeout(checkVideoReady, 500);
+                }
+            };
+
+            checkVideoReady();
+        }, delay);
+    }
+
     // Handle local video events
     function handleLocalPlay(state) {
-        if (!isConnected || !state) return;
+        if (!isConnected || !state || !onRoomVideoPage()) return;
         
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
             console.log('[OpenSync] Skipping PLAY broadcast (navigation/loading in progress)');
@@ -566,7 +731,7 @@
     }
 
     function handleLocalPause(state) {
-        if (!isConnected || !state) return;
+        if (!isConnected || !state || !onRoomVideoPage()) return;
         
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
             console.log('[OpenSync] Skipping PAUSE broadcast (navigation/loading in progress)');
@@ -582,7 +747,7 @@
     }
 
     function handleLocalSeek(state) {
-        if (!isConnected || !state) return;
+        if (!isConnected || !state || !onRoomVideoPage()) return;
         
         // Don't broadcast video events if we're navigating, redirect is pending, or waiting for all ready
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
@@ -601,7 +766,7 @@
     }
 
     function handleLocalBuffer(state) {
-        if (!isConnected) return;
+        if (!isConnected || !onRoomVideoPage()) return;
         
         // Don't broadcast video events if we're navigating, redirect is pending, or waiting for all ready
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
@@ -620,7 +785,7 @@
     }
 
     function handleLocalPlaying(state) {
-        if (!isConnected || !state) return;
+        if (!isConnected || !state || !onRoomVideoPage()) return;
         
         // Don't broadcast video events if we're navigating, redirect is pending, or waiting for all ready
         if (isNavigatingAway || isPendingRedirect || isWaitingForAllReady) {
@@ -643,6 +808,8 @@
     // Connect to sync server (wakes it from cold start if needed)
     async function connectToServer(url) {
         serverUrl = url || serverUrl;
+        OpenSyncWebSocketClient.setClientId(clientId);
+        const attemptId = ++connectAttemptId;
 
         try {
             console.log('[OpenSync] Connecting to server:', serverUrl);
@@ -658,7 +825,7 @@
             try {
                 await Promise.race([
                     OpenSyncWebSocketClient.wakeServer((status, attempt) => {
-                        if (!isMainFrame) return;
+                        if (!isMainFrame || isConnected || attemptId !== connectAttemptId) return;
                         if (status === 'waking' && attempt > 1) {
                             OpenSyncOverlay.updateStatus('Waking server...');
                             if (attempt === 2) {
@@ -674,6 +841,10 @@
                 ]);
             } catch (wakeErr) {
                 console.warn('[OpenSync] Server wake skipped, connecting directly:', wakeErr.message);
+            }
+
+            if (attemptId !== connectAttemptId) {
+                return false;
             }
 
             await OpenSyncWebSocketClient.connect(serverUrl, {
@@ -725,13 +896,20 @@
                 onChat: handleChatMessage,
                 onUserJoined: handleUserJoined,
                 onUserLeft: handleUserLeft,
+                onHostChanged: handleHostChanged,
                 onRoomState: handleRoomState,
                 onSyncRequest: handleSyncRequest,
                 onUrlChange: handleRemoteUrlChange,
+                onUrlChangeAccepted: handleUrlChangeAccepted,
+                onActionDenied: handleActionDenied,
                 onForceSync: handleRemoteForceSync,
                 onAllReady: handleAllReady,
                 onWaitingForOthers: handleWaitingForOthers
             });
+
+            if (attemptId !== connectAttemptId) {
+                return false;
+            }
 
             return true;
         } catch (error) {
@@ -741,8 +919,33 @@
     }
 
     // Room event handlers
+    async function persistRoomSession(lastUrl = window.location.href) {
+        if (!roomCode) return;
+
+        try {
+            await browser.storage.local.set({
+                opensync_room: {
+                    roomCode,
+                    username,
+                    serverUrl,
+                    platform: roomPlatform || currentPlatform,
+                    tabId,
+                    clientId,
+                    lastUrl,
+                    savedAt: Date.now()
+                }
+            });
+        } catch (error) {
+            console.warn('[OpenSync] Failed to save session:', error);
+        }
+    }
+
     async function handleRoomCreated(payload) {
         roomCode = payload.roomCode;
+        participantId = payload.participantId || null;
+        roomPlatform = payload.platform || currentPlatform;
+        roomVideoUrl = window.location.href;
+        lastAllReadyAt = 0;
         isHost = true;
         participantCount = 1;
 
@@ -751,21 +954,7 @@
         // Initialize content tracking
         lastKnownContentId = getContentIdFromUrl(window.location.href, currentPlatform);
 
-        // Persist session using browser.storage.local (persists across origins)
-        // Include tabSessionId to prevent other tabs from hijacking this session
-        try {
-            await browser.storage.local.set({
-                opensync_room: {
-                    roomCode: payload.roomCode,
-                    username: username,
-                    serverUrl: serverUrl,
-                    platform: currentPlatform,
-                    tabSessionId: tabSessionId  // Tab-specific ID to isolate sync
-                }
-            });
-        } catch (e) {
-            console.warn('[OpenSync] Failed to save session:', e);
-        }
+        await persistRoomSession();
 
         // Send current URL and video time to server so joining users can be redirected and synced
         if (isConnected) {
@@ -774,7 +963,7 @@
             const currentTime = state?.currentTime || 0;
             
             console.log('[OpenSync] Sending initial URL with time:', currentTime.toFixed(2));
-            OpenSyncWebSocketClient.sendUrlChange(window.location.href, currentTime);
+            OpenSyncWebSocketClient.sendUrlChange(window.location.href, currentTime, roomPlatform || currentPlatform);
             
             // Also send video state for sync
             if (state) {
@@ -803,6 +992,14 @@
 
     // Handle Force Sync button click
     function handleForceSync() {
+        if (!onRoomVideoPage()) {
+            if (isMainFrame) {
+                OpenSyncOverlay.addSystemMessage('Open the room video before forcing a sync.');
+                if (roomVideoUrl) showOpenRoomLink(roomVideoUrl);
+            }
+            return;
+        }
+
         // Global Mode: Request state from iframe first
         if (isGlobalMode && iframeVideoSource && !OpenSyncVideoController.isAvailable()) {
             console.log('[OpenSync] Force Sync: Requesting state from iframe (Global Mode)');
@@ -877,88 +1074,224 @@
         }, 100);
     }
 
+    function resolvePendingJoin(result) {
+        if (!pendingJoinRequest) return;
+
+        const request = pendingJoinRequest;
+        pendingJoinRequest = null;
+
+        if (request.timer) clearTimeout(request.timer);
+
+        try {
+            request.sendResponse(result);
+        } catch (error) {
+            // The popup may already be gone.
+        }
+    }
+
+    function canAutoRedirectTo(targetUrl) {
+        try {
+            const target = new URL(targetUrl);
+            const current = new URL(window.location.href);
+
+            if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+            if (target.origin === current.origin) return true;
+
+            const platform = roomPlatform || currentPlatform;
+            if (!platform || platform === 'global') return false;
+
+            return !!(
+                window.OpenSyncPlatformControllers &&
+                window.OpenSyncPlatformControllers.isUrlAllowedForPlatform(platform, target.href)
+            );
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function showOpenRoomLink(url) {
+        if (!isMainFrame) return;
+
+        try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+
+            const platformName = getPlatformDisplayName(parsed.hostname);
+            OpenSyncOverlay.addSystemMessage(
+                `Room is on ${platformName}. <a href="${parsed.href}" target="_blank" style="color: #4CAF50; text-decoration: underline;">Open video</a>`
+            );
+        } catch (error) {
+            // Ignore invalid URLs.
+        }
+    }
+
+    async function broadcastLocalUrlChange(syncTime = 0) {
+        if (!isConnected) return;
+
+        if (!isHost) {
+            console.log('[OpenSync] Ignoring local URL change: not the host');
+            if (isMainFrame) {
+                OpenSyncOverlay.addSystemMessage('Only the host can change the video.');
+                if (roomVideoUrl) showOpenRoomLink(roomVideoUrl);
+            }
+            return;
+        }
+
+        if (currentPlatform) {
+            roomPlatform = currentPlatform;
+        }
+
+        const time = Number.isFinite(syncTime) ? syncTime : 0;
+
+        roomVideoUrl = window.location.href;
+        lastAllReadyAt = 0;
+
+        isNavigatingAway = true;
+        lastKnownUrl = window.location.href;
+        lastKnownContentId = getContentIdFromUrl(window.location.href, currentPlatform);
+
+        if (participantCount > 1) {
+            isWaitingForAllReady = true;
+            pendingSyncTime = time;
+        }
+
+        try {
+            OpenSyncVideoController.pause();
+        } catch (error) {}
+
+        OpenSyncWebSocketClient.sendUrlChange(window.location.href, time, currentPlatform);
+        await persistRoomSession();
+
+        if (isMainFrame) {
+            OpenSyncOverlay.addSystemMessage('Video changed - waiting for others to load...');
+            OpenSyncOverlay.updateStatus('Loading...');
+        }
+
+        if (participantCount > 1) {
+            scheduleVideoReadySignal(2000);
+        } else {
+            isNavigatingAway = false;
+        }
+    }
+
     async function handleRoomJoined(payload) {
         roomCode = payload.roomCode;
-        isHost = false;
+        participantId = payload.participantId || participantId;
+        isHost = payload.isHost === true;
         participantCount = payload.participants || 2;
-        
-        // Set platform from room if available
-        if (payload.platform && !currentPlatform) {
+        roomPlatform = payload.platform || roomPlatform || currentPlatform;
+        roomVideoUrl = payload.currentUrl || roomVideoUrl || window.location.href;
+
+        // If a user followed the room's own "Open video" link, this is not a
+        // local navigation even though the page URL changed.
+        if (isNavigation && payload.currentUrl &&
+            isSameContent(payload.currentUrl, window.location.href, currentPlatform)) {
+            isNavigation = false;
+        }
+
+        // Respond to the popup before any redirect can tear down the message
+        // channel. This used to make successful joins look like failures.
+        resolvePendingJoin({
+            success: true,
+            roomCode,
+            participants: participantCount,
+            platform: roomPlatform,
+            isHost
+        });
+
+        // Set platform from room if available. Never replace a platform that was
+        // detected on the current page with a stale source platform.
+        if (payload.platform === 'global') {
+            currentPlatform = 'global';
+            isGlobalMode = true;
+            console.log('[OpenSync] Global Mode enabled from room platform');
+            OpenSyncVideoController.setPlatform(currentPlatform);
+        } else if (payload.platform && (!currentPlatform || currentPlatform === payload.platform)) {
             currentPlatform = payload.platform;
             console.log('[OpenSync] Platform set from room:', currentPlatform);
-            
-            // Initialize the bridge for this platform
             OpenSyncVideoController.setPlatform(currentPlatform);
-            
-            // Set Global Mode flag if platform is 'global'
-            if (currentPlatform === 'global') {
-                isGlobalMode = true;
-                console.log('[OpenSync] Global Mode enabled from room platform');
+        }
+
+        console.log('[OpenSync] Joined room:', roomCode, 'host:', isHost, 'platform:', roomPlatform);
+
+        await persistRoomSession();
+
+        // Update content tracking to match the current page.
+        lastKnownUrl = window.location.href;
+        lastKnownContentId = getContentIdFromUrl(window.location.href, currentPlatform);
+
+        // A manual navigation updates the room; a join follows the room.
+        let redirected = false;
+
+        if (isNavigation) {
+            console.log('[OpenSync] Manual navigation detected');
+            isNavigation = false;
+            isReconnectingAfterRedirect = false;
+
+            if (isHost) {
+                await broadcastLocalUrlChange(0);
+            } else if (isMainFrame) {
+                OpenSyncOverlay.addSystemMessage('Only the host can change the video.');
+                if (payload.currentUrl) showOpenRoomLink(payload.currentUrl);
             }
-        }
+        } else if (payload.currentUrl && !isReconnectingAfterRedirect &&
+                   !isSameContent(payload.currentUrl, window.location.href, currentPlatform)) {
 
-        console.log('[OpenSync] Joined room:', roomCode);
-
-        // Persist session using browser.storage.local FIRST (before any redirect)
-        // This persists across origins which is critical for cross-site redirects
-        // Include tabSessionId to prevent other tabs from hijacking this session
-        try {
-            await browser.storage.local.set({
-                opensync_room: {
-                    roomCode: payload.roomCode,
-                    username: username,
-                    serverUrl: serverUrl,
-                    platform: currentPlatform,
-                    tabSessionId: tabSessionId  // Tab-specific ID to isolate sync
-                }
-            });
-            console.log('[OpenSync] Session saved to browser.storage.local');
-        } catch (e) {
-            console.warn('[OpenSync] Failed to save session:', e);
-        }
-
-        // Update content tracking to match room's URL (prevents checkUrl from detecting false changes)
-        if (payload.currentUrl) {
-            lastKnownUrl = window.location.href;
-            lastKnownContentId = getContentIdFromUrl(window.location.href, currentPlatform);
-            console.log('[OpenSync] Updated content tracking:', lastKnownContentId);
-        }
-        
-        // Check if we need to redirect to the video URL.
-        // Skip entirely if we just arrived via a sync redirect (prevents infinite loops).
-        if (payload.currentUrl && !isReconnectingAfterRedirect &&
-            !isSameContent(payload.currentUrl, window.location.href, currentPlatform)) {
-            
-            // Per-session redirect guard (sessionStorage is tab-scoped, resets per origin)
-            const redirectCount = parseInt(sessionStorage.getItem('opensync_redirect_count') || '0', 10);
-            if (redirectCount >= 1) {
-                console.warn('[OpenSync] Already redirected this session, refusing another redirect');
-                await browser.storage.local.remove(['opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']);
+            if (!canAutoRedirectTo(payload.currentUrl)) {
+                console.warn('[OpenSync] Refusing unsafe automatic redirect:', payload.currentUrl);
+                showOpenRoomLink(payload.currentUrl);
             } else {
-                console.log('[OpenSync] Joining from different page, redirecting to video:', payload.currentUrl);
-                sessionStorage.setItem('opensync_redirect_count', String(redirectCount + 1));
-
-                isPendingRedirect = true;
-                isNavigatingAway = true;
-                pendingRedirectUrl = payload.currentUrl;
-                
+                // Per-origin redirect guard.
+                let redirectCount = 0;
                 try {
-                    await browser.storage.local.set({
-                        opensync_redirect: Date.now(),
-                        opensync_just_switched_url: true
-                    });
-                } catch (e) {
-                    console.warn('[OpenSync] Failed to save redirect flags:', e);
+                    redirectCount = parseInt(sessionStorage.getItem('opensync_redirect_count') || '0', 10);
+                } catch (error) {}
+
+                if (redirectCount >= 1) {
+                    console.warn('[OpenSync] Already redirected this session, refusing another redirect');
+                    await clearRedirectArtifacts();
+                    if (isMainFrame) {
+                        OpenSyncOverlay.addSystemMessage('The room is on another video.');
+                        showOpenRoomLink(payload.currentUrl);
+                    }
+                } else {
+                    console.log('[OpenSync] Joining from different page, redirecting to video:', payload.currentUrl);
+                    try {
+                        sessionStorage.setItem('opensync_redirect_count', String(redirectCount + 1));
+                    } catch (error) {}
+
+                    isPendingRedirect = true;
+                    isNavigatingAway = true;
+                    pendingRedirectUrl = payload.currentUrl;
+
+                    // Persist before navigating. The target tab is the same
+                    // browsing context and will reclaim the session.
+                    await persistRoomSession(payload.currentUrl);
+
+                    try {
+                        await browser.storage.local.set({
+                            [redirectStorageKey('redirect')]: Date.now(),
+                            [redirectStorageKey('just_switched_url')]: true,
+                            [redirectStorageKey('sync_time')]: payload.syncTime || 0
+                        });
+                    } catch (error) {
+                        console.warn('[OpenSync] Failed to save redirect flags:', error);
+                    }
+
+                    lastKnownUrl = payload.currentUrl;
+                    lastKnownContentId = getContentIdFromUrl(payload.currentUrl, currentPlatform);
+
+                    // Give the popup response a moment to leave before the page
+                    // unloads, then suspend (not explicitly leave) the room.
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                    OpenSyncWebSocketClient.suspendForNavigation();
+                    window.location.href = payload.currentUrl;
+                    redirected = true;
+                    return;
                 }
-                
-                lastKnownUrl = payload.currentUrl;
-                lastKnownContentId = getContentIdFromUrl(payload.currentUrl, currentPlatform);
-                
-                window.location.href = payload.currentUrl;
-                return;
             }
         }
-        
+
         isReconnectingAfterRedirect = false;
 
         // Only create overlay in main frame
@@ -972,7 +1305,7 @@
             });
             OpenSyncOverlay.updateRoomInfo(roomCode, participantCount);
             OpenSyncOverlay.updateStatus('Syncing');
-            
+
             // Only show "Joined" message if not a reconnection after redirect
             if (!payload.isReconnection) {
                 OpenSyncOverlay.addSystemMessage('Joined the room!');
@@ -981,29 +1314,73 @@
             }
         }
 
-        // Sync URL: If we navigated (changed video), tell room. Else follow room.
-        if (isNavigation) {
-            console.log('[OpenSync] We navigated, pushing update to room');
-            OpenSyncWebSocketClient.sendUrlChange(window.location.href);
-            isNavigation = false;
-        } else if (payload.currentUrl && !isReconnectingAfterRedirect &&
-                   !isSameContent(payload.currentUrl, window.location.href, currentPlatform)) {
-            handleRemoteUrlChange({ url: payload.currentUrl });
+        // If the room is in a URL transition, tell the server this client is
+        // ready once its player has loaded.
+        if (payload.pendingSync && !redirected) {
+            // Do not re-enter the loading state if ALL_READY already arrived
+            // while this join handler was running.
+            if (!lastAllReadyAt || Date.now() - lastAllReadyAt > 5000) {
+                isWaitingForAllReady = true;
+                scheduleVideoReadySignal(1500);
+            }
         }
 
-        // Request sync from host
         OpenSyncWebSocketClient.requestSync();
+    }
+
+    function handleHostChanged(payload) {
+        // The same broadcast goes to every client; only the named participant
+        // is the new host. participantId is a public per-membership identifier;
+        // the secret reconnection clientId is never broadcast.
+        isHost = payload.participantId
+            ? payload.participantId === participantId
+            : payload.username === username;
+
+        if (!isHost) return;
+
+        participantCount = payload.participants || participantCount;
+        console.log('[OpenSync] You are now the host');
+
+        if (isMainFrame) {
+            OpenSyncOverlay.updateRoomInfo(roomCode, participantCount);
+            OpenSyncOverlay.addSystemMessage('You are now the room host');
+        }
+
+        try {
+            browser.runtime.sendMessage({
+                type: 'SET_ROOM',
+                room: {
+                    code: roomCode,
+                    participants: participantCount,
+                    isHost,
+                    platform: roomPlatform || currentPlatform,
+                    tabId
+                }
+            }).catch(() => {});
+        } catch (error) {}
     }
 
     function handleRoomError(payload) {
         console.error('[OpenSync] Room error:', payload.message);
 
-        // If room invalid, clear session
-        browser.storage.local.remove(['opensync_room', 'opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']).catch(() => {});
+        resolvePendingJoin({
+            success: false,
+            error: payload.message || 'Room error'
+        });
 
-        if (isMainFrame) {
+        browser.storage.local.remove(['opensync_room', ...redirectArtifactKeys()]).catch(() => {});
+        try {
+            browser.runtime.sendMessage({ type: 'ROOM_DISCONNECTED' }).catch(() => {});
+        } catch (error) {}
+
+        if (isMainFrame && OpenSyncOverlay.exists()) {
             OpenSyncOverlay.addSystemMessage('Error: ' + payload.message);
         }
+    }
+
+    function onRoomVideoPage() {
+        if (!roomVideoUrl) return true;
+        return isSameContent(roomVideoUrl, window.location.href, currentPlatform);
     }
 
     // Remote video control handlers
@@ -1011,6 +1388,11 @@
         // Ignore remote commands if a redirect is pending - we're about to change pages
         if (isPendingRedirect) {
             console.log(`[OpenSync] Ignoring remote ${type} (redirect pending to ${pendingRedirectUrl})`);
+            return;
+        }
+
+        if (!onRoomVideoPage()) {
+            console.log(`[OpenSync] Ignoring remote ${type} (not on room video)`);
             return;
         }
         
@@ -1079,6 +1461,9 @@
                     }
                 }
                 OpenSyncVideoController.play();
+                if (!isGlobalMode) {
+                    verifyPlaybackStarted();
+                }
                 break;
             case 'PAUSE':
                 // Update local state tracker so we don't echo back
@@ -1099,7 +1484,10 @@
                 if (payload.isPlaying === true) {
                     lastPlayingState = true;
                     // Add small delay to let seek settle before playing
-                    setTimeout(() => OpenSyncVideoController.play(), 500);
+                    setTimeout(() => {
+                        OpenSyncVideoController.play();
+                        verifyPlaybackStarted();
+                    }, 500);
                 } else if (payload.isPlaying === false) {
                     lastPlayingState = false;
                     OpenSyncVideoController.pause();
@@ -1122,6 +1510,11 @@
         // Ignore sync updates if a redirect is pending
         if (isPendingRedirect) {
             console.log('[OpenSync] Ignoring sync (redirect pending)');
+            return;
+        }
+
+        if (!onRoomVideoPage()) {
+            console.log('[OpenSync] Ignoring sync (not on room video)');
             return;
         }
         
@@ -1165,8 +1558,8 @@
     }
 
     function handleSyncRequest(payload) {
-        // Only host responds to sync requests
-        if (!isHost) return;
+        // Only the host on the room's current video can answer.
+        if (!isHost || !onRoomVideoPage()) return;
 
         // Global Mode: Request state from iframe
         if (isGlobalMode && iframeVideoSource && !OpenSyncVideoController.isAvailable()) {
@@ -1187,9 +1580,14 @@
     }
 
     function handleChatMessage(payload) {
-        if (payload.username !== username && isMainFrame) {
-            OpenSyncOverlay.addChatMessage(payload.username, payload.text, false);
-        }
+        if (!isMainFrame) return;
+
+        // The server excludes the sender, but use the public participant id
+        // rather than the display name so two users with the same name can chat.
+        if (payload.participantId && payload.participantId === participantId) return;
+        if (!payload.participantId && payload.username === username) return;
+
+        OpenSyncOverlay.addChatMessage(payload.username, payload.text, false);
     }
 
     function handleUserJoined(payload) {
@@ -1254,6 +1652,17 @@
                     handleLeaveRoom(sendResponse);
                     return true;
 
+                case 'GET_SESSION_STATUS':
+                    sendResponse({
+                        connected: isConnected && !!roomCode,
+                        roomCode,
+                        participants: participantCount,
+                        isHost,
+                        platform: roomPlatform || currentPlatform,
+                        tabId
+                    });
+                    return false;
+
                 case 'ROOM_UPDATED':
                     // Background script informing us about room state
                     if (message.room) {
@@ -1275,6 +1684,11 @@
 
     async function handleCreateRoom(message, sendResponse) {
         try {
+            await identityReady;
+            OpenSyncWebSocketClient.setClientId(clientId);
+
+            isGlobalMode = !!message.globalMode;
+
             // Check if Global Mode is requested
             if (message.globalMode) {
                 isGlobalMode = true;
@@ -1291,6 +1705,8 @@
                 console.log('[OpenSync] Creating room without platform selection');
             }
 
+            roomPlatform = currentPlatform;
+
             // Set username if provided
             if (message.username) {
                 username = message.username;
@@ -1299,7 +1715,7 @@
 
             // Initialize if needed
             if (!isInitialized) {
-                init();
+                await init();
             }
 
             // Re-detect video with platform (including Global Mode for bridge initialization)
@@ -1331,14 +1747,19 @@
 
             // Wait for room creation with timeout
             let waited = 0;
-            while (!roomCode && waited < 3000) {
+            while (!roomCode && waited < 5000) {
                 await new Promise(resolve => setTimeout(resolve, 100));
                 waited += 100;
             }
 
             if (roomCode) {
                 console.log('[OpenSync] Room created successfully:', roomCode);
-                sendResponse({ success: true, roomCode: roomCode });
+                sendResponse({
+                    success: true,
+                    roomCode,
+                    platform: roomPlatform || currentPlatform,
+                    isHost: true
+                });
             } else {
                 sendResponse({ success: false, error: 'Room creation timeout' });
             }
@@ -1348,50 +1769,50 @@
         }
     }
 
-    async function handleJoinRoom(message, sendResponse) {
-        try {
-            console.log('[OpenSync] Joining room:', message.roomCode);
+    function handleJoinRoom(message, sendResponse) {
+        (async () => {
+            try {
+                await identityReady;
+                OpenSyncWebSocketClient.setClientId(clientId);
 
-            // Set username if provided
-            if (message.username) {
-                username = message.username;
-                console.log('[OpenSync] Setting username:', username);
+                console.log('[OpenSync] Joining room:', message.roomCode);
+
+                if (message.username) {
+                    username = message.username;
+                    console.log('[OpenSync] Setting username:', username);
+                }
+
+                if (!isInitialized) {
+                    await init();
+                }
+
+                serverUrl = message.serverUrl || serverUrl;
+                const connected = await connectToServer(serverUrl);
+
+                if (!connected) {
+                    sendResponse({ success: false, error: 'Could not connect to server' });
+                    return;
+                }
+
+                // The join response is delivered by handleRoomJoined or
+                // handleRoomError. Responding before a redirect prevents the
+                // popup from seeing a false "Could not connect" error.
+                if (pendingJoinRequest) {
+                    resolvePendingJoin({ success: false, error: 'Join superseded' });
+                }
+
+                const request = { sendResponse, timer: null };
+                request.timer = setTimeout(() => {
+                    resolvePendingJoin({ success: false, error: 'Join timeout' });
+                }, 6000);
+                pendingJoinRequest = request;
+
+                OpenSyncWebSocketClient.joinRoom(message.roomCode, username);
+            } catch (error) {
+                console.error('[OpenSync] Join room error:', error);
+                resolvePendingJoin({ success: false, error: error.message });
             }
-
-            // Initialize if needed
-            if (!isInitialized) {
-                init();
-            }
-
-            // Connect to server
-            serverUrl = message.serverUrl || serverUrl;
-            const connected = await connectToServer(serverUrl);
-
-            if (!connected) {
-                sendResponse({ success: false, error: 'Could not connect to server' });
-                return;
-            }
-
-            // Join room
-            OpenSyncWebSocketClient.joinRoom(message.roomCode, username);
-
-            // Wait for join confirmation with timeout
-            let waited = 0;
-            while (roomCode !== message.roomCode && waited < 3000) {
-                await new Promise(resolve => setTimeout(resolve, 100));
-                waited += 100;
-            }
-
-            if (roomCode === message.roomCode) {
-                console.log('[OpenSync] Joined room successfully');
-                sendResponse({ success: true, participants: participantCount });
-            } else {
-                sendResponse({ success: false, error: 'Could not join room' });
-            }
-        } catch (error) {
-            console.error('[OpenSync] Join room error:', error);
-            sendResponse({ success: false, error: error.message });
-        }
+        })();
     }
 
     function handleLeaveRoom(sendResponse) {
@@ -1403,18 +1824,38 @@
         isConnected = false;
         isHost = false;
         roomCode = null;
+        roomPlatform = null;
+        roomVideoUrl = null;
+        participantId = null;
+        lastAllReadyAt = 0;
         participantCount = 1;
         isReconnectingAfterRedirect = false;
+        isPendingRedirect = false;
+        isNavigatingAway = false;
+        isWaitingForAllReady = false;
+        isGlobalMode = false;
+        iframeVideoSource = null;
+        iframeVideoFrameId = null;
+        iframeVideoScore = -1;
 
-        browser.storage.local.remove(['opensync_room', 'opensync_redirect', 'opensync_just_switched_url', 'opensync_sync_time']).catch(() => {});
+        browser.storage.local.remove([
+            'opensync_room',
+            ...redirectArtifactKeys()
+        ]).catch(() => {});
         try { sessionStorage.removeItem('opensync_redirect_count'); } catch (e) {}
 
+        resolvePendingJoin({ success: false, error: 'Left room' });
         sendResponse({ success: true });
     }
 
     // Handle remote Force Sync command
     function handleRemoteForceSync(payload) {
-        console.log('[OpenSync] Received Force Sync command at', payload.currentTime?.toFixed(2));
+        if (!onRoomVideoPage()) return;
+        if (!payload || typeof payload.currentTime !== 'number' || !Number.isFinite(payload.currentTime)) {
+            return;
+        }
+
+        console.log('[OpenSync] Received Force Sync command at', payload.currentTime.toFixed(2));
 
         // Show message to user
         if (isMainFrame) {
@@ -1459,6 +1900,7 @@
             // Step 3: Play after seek settles
             setTimeout(() => {
                 videoController.play();
+                verifyPlaybackStarted();
 
                 // Update our state tracking
                 lastPlayingState = true;
@@ -1473,8 +1915,10 @@
 
     // Handle ALL_READY - all users have loaded, time to sync and play
     function handleAllReady(payload) {
+        if (!onRoomVideoPage()) return;
         console.log('[OpenSync] All users ready! Syncing to', payload.currentTime, 'seconds');
-        
+
+        lastAllReadyAt = Date.now();
         isWaitingForAllReady = false;
         
         if (isMainFrame) {
@@ -1482,7 +1926,7 @@
             OpenSyncOverlay.updateStatus('Syncing');
         }
         
-        const syncTime = payload.currentTime || 0;
+        const syncTime = Number.isFinite(payload.currentTime) ? payload.currentTime : 0;
         
         // Global Mode: Relay to iframe
         if (isGlobalMode && iframeVideoSource && !OpenSyncVideoController.isAvailable()) {
@@ -1506,7 +1950,52 @@
             videoController.play();
             lastPlayingState = true;
             lastLocalActionTime = 0; // Allow remote commands
+            verifyPlaybackStarted();
         }, 300);
+    }
+
+    function handlePlaybackBlocked(reason) {
+        if (!isMainFrame) return;
+
+        const now = Date.now();
+        if (now - lastPlaybackBlockedAt < 3000) return;
+        lastPlaybackBlockedAt = now;
+
+        console.log('[OpenSync] Playback was blocked:', reason);
+
+        if (typeof OpenSyncOverlay.showPlayPrompt === 'function') {
+            OpenSyncOverlay.showPlayPrompt(() => {
+                OpenSyncOverlay.hidePlayPrompt();
+                OpenSyncVideoController.resumePlayback();
+            });
+        } else {
+            OpenSyncOverlay.addSystemMessage('Click play to start synced playback');
+        }
+    }
+
+    function verifyPlaybackStarted(delay = 1200) {
+        if (!isMainFrame) return;
+
+        setTimeout(() => {
+            const state = OpenSyncVideoController.getState();
+            if (state && state.isPlaying === false) {
+                handlePlaybackBlocked('AutoplayBlocked');
+            }
+        }, delay);
+    }
+
+    function sendHeartbeatSync() {
+        if (!isMainFrame || !isConnected || !roomCode || !isHost) return;
+        if (isPendingRedirect || isWaitingForAllReady || isNavigatingAway) return;
+
+        const state = OpenSyncVideoController.getState();
+        if (!state) return;
+
+        OpenSyncWebSocketClient.sendSync({
+            currentTime: state.currentTime,
+            isPlaying: state.isPlaying,
+            playbackRate: state.playbackRate || 1
+        });
     }
 
     // Handle WAITING_FOR_OTHERS - show loading status
@@ -1524,8 +2013,9 @@
     // Send VIDEO_READY signal when our video is ready to play
     function sendVideoReadySignal() {
         if (!isConnected) return;
-        
+
         console.log('[OpenSync] Sending VIDEO_READY signal');
+        isNavigatingAway = false;
         OpenSyncWebSocketClient.sendVideoReady();
         
         if (isMainFrame) {
@@ -1533,215 +2023,35 @@
         }
     }
 
-    // Auto-play after redirect for streaming platforms
-    // Uses multiple retries with increasing delays
-    let autoPlayAttempts = 0;
-    const MAX_AUTOPLAY_ATTEMPTS = 10;
-    
-    function autoPlayAfterRedirect() {
-        autoPlayAttempts = 0;
-        attemptAutoPlay();
-    }
-    
-    function attemptAutoPlay() {
-        autoPlayAttempts++;
-        console.log(`[OpenSync] Auto-play attempt ${autoPlayAttempts}/${MAX_AUTOPLAY_ATTEMPTS} for platform:`, currentPlatform);
-        
-        // Check if video is already playing
-        const video = document.querySelector('video');
-        if (video && !video.paused) {
-            console.log('[OpenSync] Video is already playing, auto-play successful!');
-            return;
-        }
-        
-        // Try using the video controller's play function
-        const state = OpenSyncVideoController.getState();
-        if (state && state.isPlaying === false) {
-            console.log('[OpenSync] Video is paused, attempting to play via controller...');
-            OpenSyncVideoController.play();
-        }
-        
-        // Platform-specific auto-play handling
-        let clicked = false;
-        if (currentPlatform === 'netflix') {
-            clicked = tryClickNetflixPlay();
-        } else if (currentPlatform === 'primevideo') {
-            clicked = tryClickPrimeVideoPlay();
-        } else if (currentPlatform === 'hotstar') {
-            clicked = tryClickHotstarPlay();
-        }
-        
-        // If video still not playing and we haven't exceeded max attempts, retry
-        if (autoPlayAttempts < MAX_AUTOPLAY_ATTEMPTS) {
-            setTimeout(() => {
-                const v = document.querySelector('video');
-                if (v && v.paused) {
-                    attemptAutoPlay();
-                } else if (v && !v.paused) {
-                    console.log('[OpenSync] Video started playing!');
-                }
-            }, 1000); // Retry every 1 second
-        } else {
-            console.log('[OpenSync] Max auto-play attempts reached');
-            if (isMainFrame) {
-                OpenSyncOverlay.addSystemMessage('Click play to start synced playback');
-            }
-        }
-    }
-    
-    // Netflix auto-play: click the big play button if present
-    function tryClickNetflixPlay() {
-        console.log('[OpenSync] Netflix: looking for play button...');
-        
-        // Try multiple selectors for Netflix play button (updated for current Netflix UI)
-        const playButtonSelectors = [
-            // Current Netflix selectors
-            '[data-uia="watch-video-player-play-button"]',
-            '[data-uia="player-play-button"]',
-            'button[data-uia*="play"]',
-            '.watch-video--player-view [aria-label*="play" i]',
-            // Older/alternative selectors
-            '[data-uia="player-big-play-button"]',
-            '.PlayerControlsNeo__button--play',
-            '.button-nfplayerPlay',
-            // Generic play button patterns
-            'button[aria-label="Play"]',
-            'button[aria-label="play"]',
-            '.nf-player-container button[aria-label*="play" i]',
-            // SVG play icon button
-            'button svg[data-name="Play"]',
-        ];
-        
-        for (const selector of playButtonSelectors) {
-            try {
-                const playButton = document.querySelector(selector);
-                if (playButton) {
-                    console.log('[OpenSync] Found Netflix play button:', selector);
-                    // Try both click methods
-                    playButton.click();
-                    playButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                    return true;
-                }
-            } catch (e) {
-                console.log('[OpenSync] Selector failed:', selector, e);
-            }
-        }
-        
-        // Try to find any button with play in its accessible name
-        const allButtons = document.querySelectorAll('button');
-        for (const btn of allButtons) {
-            const ariaLabel = btn.getAttribute('aria-label') || '';
-            const dataUia = btn.getAttribute('data-uia') || '';
-            if (ariaLabel.toLowerCase().includes('play') || dataUia.toLowerCase().includes('play')) {
-                console.log('[OpenSync] Found play button via attributes:', ariaLabel || dataUia);
-                btn.click();
-                return true;
-            }
-        }
-        
-        // Try video.play() directly as last resort
-        const video = document.querySelector('video');
-        if (video && video.paused) {
-            console.log('[OpenSync] Trying direct video.play()...');
-            video.play().catch(e => console.log('[OpenSync] Direct play failed:', e.message));
-        }
-        
-        return false;
-    }
-    
-    // Prime Video auto-play
-    function tryClickPrimeVideoPlay() {
-        console.log('[OpenSync] Prime Video: looking for play button...');
-        
-        const playButtonSelectors = [
-            // Current Prime Video selectors
-            '.atvwebplayersdk-playpause-button[aria-label*="Play" i]',
-            '[data-testid="play-button"]',
-            '.atvwebplayersdk-playpause-button',
-            '.fqye4e3[aria-label*="play" i]',
-            // Player controls
-            '.dv-player-fullscreen button[aria-label*="play" i]',
-            'button[aria-label*="Play" i]',
-            // Fallback
-            '.webPlayerContainer button[aria-label*="play" i]'
-        ];
-        
-        for (const selector of playButtonSelectors) {
-            try {
-                const playButton = document.querySelector(selector);
-                if (playButton) {
-                    console.log('[OpenSync] Found Prime Video play button:', selector);
-                    playButton.click();
-                    return true;
-                }
-            } catch (e) {}
-        }
-        
-        // Direct play attempt
-        const video = document.querySelector('video');
-        if (video && video.paused) {
-            video.play().catch(e => console.log('[OpenSync] Direct play failed:', e.message));
-        }
-        
-        return false;
-    }
-    
-    // Hotstar auto-play
-    function tryClickHotstarPlay() {
-        console.log('[OpenSync] Hotstar: looking for play button...');
-        
-        const playButtonSelectors = [
-            '.bmpui-ui-playbacktogglebutton',
-            '[data-testid="play-button"]',
-            '.icon-player-play',
-            'button[aria-label*="Play" i]',
-            '.bmpui-ui-hugeplaybacktogglebutton'
-        ];
-        
-        for (const selector of playButtonSelectors) {
-            try {
-                const playButton = document.querySelector(selector);
-                if (playButton) {
-                    console.log('[OpenSync] Found Hotstar play button:', selector);
-                    playButton.click();
-                    return true;
-                }
-            } catch (e) {}
-        }
-        
-        // Direct play attempt
-        const video = document.querySelector('video');
-        if (video && video.paused) {
-            video.play().catch(e => console.log('[OpenSync] Direct play failed:', e.message));
-        }
-        
-        return false;
-    }
-
     // URL Sync Logic - track redirect state locally to avoid async check every second
     let isInRedirectMode = false;
     let checkUrlInitialized = false;
-    
-    browser.storage.local.get('opensync_redirect').then(result => {
-        const ts = result.opensync_redirect;
-        const isFresh = typeof ts === 'number' ? (Date.now() - ts < 30000) : ts === true;
-        isInRedirectMode = !!ts && isFresh;
-        if (isInRedirectMode) {
-            console.log('[OpenSync] Redirect mode detected, suppressing URL checks for 5s');
-            setTimeout(() => {
-                isInRedirectMode = false;
-                console.log('[OpenSync] Redirect mode ended');
-            }, 5000);
-        }
+
+    if (isMainFrame) {
+        identityReady.then(() => browser.storage.local.get(redirectStorageKey('redirect')))
+            .then(result => {
+                const ts = result[redirectStorageKey('redirect')];
+                const isFresh = typeof ts === 'number' ? (Date.now() - ts < 30000) : ts === true;
+                isInRedirectMode = !!ts && isFresh;
+                if (isInRedirectMode) {
+                    console.log('[OpenSync] Redirect mode detected, suppressing URL checks for 5s');
+                    setTimeout(() => {
+                        isInRedirectMode = false;
+                    }, 5000);
+                }
+                checkUrlInitialized = true;
+            })
+            .catch(() => {
+                checkUrlInitialized = true;
+            });
+    } else {
         checkUrlInitialized = true;
-    }).catch(() => {
-        checkUrlInitialized = true;
-    });
+    }
     
     // Safety timeout: clear isWaitingForAllReady if it stays true too long
     // This prevents the client from being stuck if ALL_READY is never received
     let waitingForReadyStartTime = null;
-    const MAX_WAITING_TIME = 30000; // 30 seconds max
+    const MAX_WAITING_TIME = 20000; // Server forces the transition at 15s
     
     setInterval(() => {
         if (isWaitingForAllReady) {
@@ -1763,205 +2073,215 @@
     }, 5000);
     
     function checkUrl() {
-        // Skip if redirect mode check hasn't completed yet
         if (!checkUrlInitialized) {
             return;
         }
         
-        // Skip if we're in redirect mode or pending redirect (prevent echo/loops)
         if (isInRedirectMode || isPendingRedirect) {
             return;
         }
         
-        // Skip if we're waiting for all users to be ready (we just arrived via redirect)
         if (isWaitingForAllReady) {
             return;
         }
 
         const currentUrl = window.location.href;
         
-        // URL hasn't changed
         if (currentUrl === lastKnownUrl) {
             return;
         }
 
-        // Extract content IDs to check if actual content changed
+        // SPA navigation can change platform without a full page load.
+        if (!isGlobalMode && window.OpenSyncPlatformControllers) {
+            const newPlatform = window.OpenSyncPlatformControllers.detectPlatform();
+            if (newPlatform && newPlatform !== currentPlatform) {
+                currentPlatform = newPlatform;
+                OpenSyncVideoController.setPlatform(newPlatform);
+            }
+        }
+
         const currentContentId = getContentIdFromUrl(currentUrl, currentPlatform);
         const previousContentId = lastKnownContentId;
 
-        // Update tracking
         lastKnownUrl = currentUrl;
         lastKnownContentId = currentContentId;
 
-        // Only broadcast if content actually changed (not just params like playback position)
         if (currentContentId && previousContentId && currentContentId === previousContentId) {
             console.log('[OpenSync] URL params changed but same content, not broadcasting');
             return;
         }
 
-        // Content changed - broadcast to room
-        if (isConnected && currentContentId) {
-            // Get current video time before pausing (this is where we want everyone to sync)
-            const state = OpenSyncVideoController.getState();
-            const currentTime = state?.currentTime || 0;
-            
-            // Set flag to prevent video events from being broadcast during transition
-            isNavigatingAway = true;
-            isWaitingForAllReady = true; // We're now waiting for all users to load
-            pendingSyncTime = currentTime;
-            
-            console.log('[OpenSync] Content changed to:', currentContentId);
-            console.log('[OpenSync] Pausing video at', currentTime, 's and waiting for all users');
-            
-            // PAUSE the video - we'll resume when all users are ready
-            OpenSyncVideoController.pause();
-            
-            // Broadcast URL change with current time so others know where to sync
-            OpenSyncWebSocketClient.sendUrlChange(currentUrl, currentTime);
-            
-            if (isMainFrame) {
-                OpenSyncOverlay.addSystemMessage('Video changed - waiting for others to load...');
-                OpenSyncOverlay.updateStatus('Loading...');
-            }
-            
-            // After video loads on new content, send VIDEO_READY
-            // Use a delay to allow the new video to initialize
-            setTimeout(() => {
+        if (!isConnected || !currentContentId) {
+            return;
+        }
+
+        if (!isHost) {
+            if (roomVideoUrl && isSameContent(currentUrl, roomVideoUrl, currentPlatform)) {
+                console.log('[OpenSync] Returned to room video, requesting sync');
                 isNavigatingAway = false;
-                console.log('[OpenSync] Video transition complete, sending ready signal');
-                sendVideoReadySignal();
-            }, 2000); // 2 second delay for SPA video transition
+                isWaitingForAllReady = false;
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Syncing');
+                }
+                OpenSyncWebSocketClient.requestSync();
+                return;
+            }
+
+            console.log('[OpenSync] Local navigation ignored: only the host can change the video');
+            if (isMainFrame) {
+                OpenSyncOverlay.addSystemMessage('Only the host can change the video.');
+                if (roomVideoUrl) showOpenRoomLink(roomVideoUrl);
+            }
+            return;
+        }
+
+        console.log('[OpenSync] Content changed to:', currentContentId);
+
+        // The old video's timestamp is meaningless for new content. Start the
+        // new content from the beginning instead of seeking everyone near the
+        // previous episode's end.
+        broadcastLocalUrlChange(0);
+    }
+
+    function handleUrlChangeAccepted(payload) {
+        if (!payload || payload.waitingForOthers) return;
+
+        // The server has no other active participants for this transition
+        // (for example the other viewer just disconnected). Do not sit in the
+        // 20-second loading state.
+        if (isWaitingForAllReady) {
+            isWaitingForAllReady = false;
+            isNavigatingAway = false;
+            if (isMainFrame) {
+                OpenSyncOverlay.updateStatus('Syncing');
+            }
         }
     }
 
-    function handleRemoteUrlChange(payload) {
+    function handleActionDenied(payload) {
+        if (!payload) return;
+
+        isWaitingForAllReady = false;
+        isNavigatingAway = false;
+        isPendingRedirect = false;
+
+        if (payload.action === 'URL_CHANGE' && payload.currentUrl) {
+            roomVideoUrl = payload.currentUrl;
+        }
+
+        if (isMainFrame) {
+            OpenSyncOverlay.updateStatus('Syncing');
+            OpenSyncOverlay.addSystemMessage(payload.message || 'Action not allowed');
+            if (payload.currentUrl) showOpenRoomLink(payload.currentUrl);
+        }
+    }
+
+    async function handleRemoteUrlChange(payload) {
         console.log('[OpenSync] Remote URL change received:', payload.url);
 
-        if (!payload.url) return;
+        if (!payload || typeof payload.url !== 'string') return;
+
+        let newUrl;
+        try {
+            newUrl = new URL(payload.url);
+        } catch (error) {
+            console.error('[OpenSync] Invalid URL update:', error);
+            return;
+        }
+
+        if (newUrl.protocol !== 'http:' && newUrl.protocol !== 'https:') {
+            console.warn('[OpenSync] Refusing to open unsafe protocol:', newUrl.protocol);
+            return;
+        }
+
+        roomVideoUrl = newUrl.href;
+
+        // The server updates the room platform when the sender navigates to a
+        // different supported site. Use it for the redirect allowlist so
+        // cross-platform episode changes still work.
+        if (payload.platform && roomPlatform !== payload.platform) {
+            roomPlatform = payload.platform;
+        }
 
         // Check if we're already on the same content
-        if (isSameContent(payload.url, window.location.href, currentPlatform)) {
-            console.log('[OpenSync] Already on same content, ignoring URL change');
+        if (isSameContent(newUrl.href, window.location.href, currentPlatform)) {
+            console.log('[OpenSync] Already on same content, acknowledging URL change');
+            // The server marked this client as not ready. It is already on the
+            // target page, so acknowledge readiness instead of stalling the
+            // room until the timeout.
+            scheduleVideoReadySignal(500);
             return;
         }
         
         // Check if this is the same URL we're already redirecting to (prevent loop)
-        if (isPendingRedirect && pendingRedirectUrl === payload.url) {
+        if (isPendingRedirect && pendingRedirectUrl === newUrl.href) {
             console.log('[OpenSync] Already redirecting to this URL, ignoring duplicate');
             return;
         }
 
+        // Never force a cross-origin navigation unless the room's platform
+        // explicitly owns that hostname. This prevents a participant from
+        // sending every viewer to a phishing lookalike domain.
+        if (!canAutoRedirectTo(newUrl.href)) {
+            console.warn('[OpenSync] Refusing unsafe automatic redirect:', newUrl.href);
+            showOpenRoomLink(newUrl.href);
+            return;
+        }
+
+        const syncTime = typeof payload.syncTime === 'number' && Number.isFinite(payload.syncTime)
+            ? payload.syncTime
+            : 0;
+
+        isPendingRedirect = true;
+        isNavigatingAway = true;
+        isWaitingForAllReady = true;
+        lastAllReadyAt = 0;
+        pendingRedirectUrl = newUrl.href;
+        pendingSyncTime = syncTime;
+
+        console.log(`[OpenSync] Auto-redirecting to: ${newUrl.href} (sync time: ${syncTime}s)`);
+
         try {
-            const newUrl = new URL(payload.url);
-            const currentUrl = new URL(window.location.href);
+            OpenSyncVideoController.pause();
+        } catch (error) {}
 
-            // Security: Check if same platform/origin for auto-redirect
-            // Allow redirect if: same origin, OR same platform domain
-            const isSameOrigin = newUrl.origin === currentUrl.origin;
-            const isSamePlatform = isSamePlatformDomain(newUrl.hostname, currentUrl.hostname);
-
-            if (isSameOrigin || isSamePlatform) {
-                // IMMEDIATELY set ALL blocking flags to stop video command processing
-                isPendingRedirect = true;
-                isNavigatingAway = true; // Also set this to block outgoing events
-                isWaitingForAllReady = true; // We'll wait for ALL_READY after loading
-                pendingRedirectUrl = payload.url;
-                pendingSyncTime = payload.syncTime || 0; // Store sync time from URL changer
-                
-                console.log(`[OpenSync] Auto-redirecting to: ${payload.url} (sync time: ${pendingSyncTime}s)`);
-                
-                // Pause current video before redirecting
-                try {
-                    OpenSyncVideoController.pause();
-                } catch (e) {}
-                
-                if (isMainFrame) {
-                    OpenSyncOverlay.addSystemMessage('Loading new video...');
-                    OpenSyncOverlay.updateStatus('Loading...');
-                }
-                
-                // Update our tracking IMMEDIATELY to prevent any URL_CHANGE echo
-                lastKnownUrl = payload.url;
-                lastKnownContentId = getContentIdFromUrl(payload.url, currentPlatform);
-                
-                // Set redirect flags using browser.storage.local (persists across origins!)
-                // Also store the sync time so we know where to seek after redirect
-                browser.storage.local.set({
-                    opensync_redirect: Date.now(),
-                    opensync_just_switched_url: true,
-                    opensync_sync_time: pendingSyncTime
-                }).then(() => {
-                    // Disconnect WebSocket BEFORE redirecting to prevent any race conditions
-                    // The new page will reconnect
-                    try {
-                        OpenSyncWebSocketClient.disconnect();
-                    } catch (e) {}
-                    
-                    window.location.href = payload.url;
-                }).catch(e => {
-                    console.error('[OpenSync] Failed to save redirect flags:', e);
-                    // Still redirect even if flag save failed
-                    try {
-                        OpenSyncWebSocketClient.disconnect();
-                    } catch (e2) {}
-                    window.location.href = payload.url;
-                });
-                return;
-            }
-
-            // Different platform/origin - need to open in new tab or show prompt
-            if (isMainFrame) {
-                if (!['http:', 'https:'].includes(newUrl.protocol)) {
-                    console.warn('[OpenSync] Refusing to display link with unsafe protocol:', newUrl.protocol);
-                    return;
-                }
-                const platformName = getPlatformDisplayName(newUrl.hostname);
-                OpenSyncOverlay.addSystemMessage(
-                    `Video changed to ${platformName}. <a href="${newUrl.href}" target="_blank" style="color: #4CAF50; text-decoration: underline;">Open in New Tab</a>`
-                );
-            }
-        } catch (e) {
-            console.error('[OpenSync] Invalid URL update:', e);
-        }
-    }
-
-    // Check if two hostnames belong to the same platform
-    function isSamePlatformDomain(hostname1, hostname2) {
-        const h1 = hostname1.toLowerCase();
-        const h2 = hostname2.toLowerCase();
-
-        // YouTube domains
-        if ((h1.includes('youtube') || h1.includes('youtu.be')) &&
-            (h2.includes('youtube') || h2.includes('youtu.be'))) {
-            return true;
+        if (isMainFrame) {
+            OpenSyncOverlay.addSystemMessage('Loading new video...');
+            OpenSyncOverlay.updateStatus('Loading...');
         }
 
-        // Netflix domains
-        if (h1.includes('netflix') && h2.includes('netflix')) {
-            return true;
+        lastKnownUrl = newUrl.href;
+        lastKnownContentId = getContentIdFromUrl(newUrl.href, currentPlatform);
+
+        try {
+            const redirectCount = parseInt(sessionStorage.getItem('opensync_redirect_count') || '0', 10);
+            sessionStorage.setItem('opensync_redirect_count', String(redirectCount + 1));
+        } catch (error) {}
+
+        try {
+            await persistRoomSession(newUrl.href);
+            await browser.storage.local.set({
+                [redirectStorageKey('redirect')]: Date.now(),
+                [redirectStorageKey('just_switched_url')]: true,
+                [redirectStorageKey('sync_time')]: syncTime
+            });
+        } catch (error) {
+            console.error('[OpenSync] Failed to save redirect flags:', error);
         }
 
-        // Prime Video / Amazon domains
-        if ((h1.includes('primevideo') || h1.includes('amazon')) &&
-            (h2.includes('primevideo') || h2.includes('amazon'))) {
-            return true;
-        }
-
-        // Hotstar domains
-        if (h1.includes('hotstar') && h2.includes('hotstar')) {
-            return true;
-        }
-
-        return false;
+        // Close without LEAVE_ROOM so the server can restore this client (and
+        // host status) during the reconnect grace period.
+        OpenSyncWebSocketClient.suspendForNavigation();
+        window.location.href = newUrl.href;
     }
 
     // Get display name for platform from hostname
     function getPlatformDisplayName(hostname) {
         const h = hostname.toLowerCase();
-        if (h.includes('youtube') || h.includes('youtu.be')) return 'YouTube';
-        if (h.includes('netflix')) return 'Netflix';
-        if (h.includes('primevideo') || h.includes('amazon')) return 'Prime Video';
-        if (h.includes('hotstar')) return 'Hotstar';
+        if (h.endsWith('youtube.com') || h.endsWith('youtu.be') || h.endsWith('youtube-nocookie.com')) return 'YouTube';
+        if (h === 'netflix.com' || h.endsWith('.netflix.com')) return 'Netflix';
+        if (h === 'primevideo.com' || h.endsWith('.primevideo.com') || h === 'amazon.com' || h.endsWith('.amazon.com')) return 'Prime Video';
+        if (h === 'hotstar.com' || h.endsWith('.hotstar.com')) return 'Hotstar';
         return hostname;
     }
 
@@ -1984,8 +2304,8 @@
             if (currentUrl !== lastUrl) {
                 lastUrl = currentUrl;
                 console.log('[OpenSync] URL changed, re-detecting video');
-                // Re-detect platform too
-                if (window.OpenSyncPlatformControllers) {
+                // Re-detect platform too, unless Global Mode was explicitly chosen.
+                if (!isGlobalMode && window.OpenSyncPlatformControllers) {
                     const newPlatform = window.OpenSyncPlatformControllers.detectPlatform();
                     if (newPlatform && newPlatform !== currentPlatform) {
                         currentPlatform = newPlatform;
