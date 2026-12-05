@@ -1,69 +1,118 @@
 // OpenSync WebSocket Server
 // Handles room management and video sync between clients
 
+'use strict';
+
 const http = require('http');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
+const DEBUG = process.env.OPEN_SYNC_DEBUG === '1';
 
-// Room storage
+// Limits and timeouts
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ROOM_CODE_RE = /^[A-Z2-9]{6}$/;
+const MAX_ROOMS = 500;
+const MAX_CLIENTS_PER_ROOM = 32;
+const MAX_TOTAL_CLIENTS = 2000;
+const MAX_USERNAME_LENGTH = 24;
+const MAX_URL_LENGTH = 2048;
+const MAX_CHAT_LENGTH = 500;
+const MAX_PAYLOAD_BYTES = 32 * 1024;
+const RECONNECT_GRACE_MS = Number(process.env.OPEN_SYNC_RECONNECT_GRACE_MS) || 30 * 1000;
+const EMPTY_ROOM_TTL_MS = Number(process.env.OPEN_SYNC_EMPTY_ROOM_TTL_MS) || 2 * 60 * 1000;
+const ROOM_TTL_MS = Number(process.env.OPEN_SYNC_ROOM_TTL_MS) || 4 * 60 * 60 * 1000;
+const READY_TIMEOUT_MS = Number(process.env.OPEN_SYNC_READY_TIMEOUT_MS) || 15 * 1000;
+const NAVIGATING_WINDOW_MS = 3 * 1000;
+const HEARTBEAT_INTERVAL_MS = 60 * 1000;
+const RATE_WINDOW_MS = 10 * 1000;
+const MAX_MESSAGES_PER_WINDOW = 150;
+
+const VALID_PLATFORMS = new Set([
+    'netflix',
+    'primevideo',
+    'hotstar',
+    'youtube',
+    'global'
+]);
+
 const rooms = new Map();
 
-// HTTP server for health checks (required by Render and for client wake polling)
-const server = http.createServer((req, res) => {
-    const cors = { 'Access-Control-Allow-Origin': '*' };
+// CORS headers for cross-origin health checks from extension content scripts
+const CORS_HEADERS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type'
+};
 
+function debug(...args) {
+    if (DEBUG) console.log('[OpenSync Server]', ...args);
+}
+
+function info(...args) {
+    console.log('[OpenSync Server]', ...args);
+}
+
+// Create HTTP server with /health endpoint so wake pings and health checks work
+const httpServer = http.createServer((req, res) => {
+    // Handle CORS preflight
     if (req.method === 'OPTIONS') {
-        res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, OPTIONS' });
+        res.writeHead(204, CORS_HEADERS);
         res.end();
         return;
     }
 
-    if (req.method === 'GET' && req.url === '/health') {
-        const body = JSON.stringify({
+    if ((req.url === '/health' || req.url === '/health?') && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS });
+        res.end(JSON.stringify({
             status: 'ok',
-            uptime: Math.floor(process.uptime()),
             rooms: rooms.size,
-            connections: wss.clients.size
-        });
-        res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
-        res.end(body);
-        return;
+            clients: wss.clients.size,
+            uptime: Math.floor(process.uptime()),
+            version: 2
+        }));
+    } else {
+        res.writeHead(404, CORS_HEADERS);
+        res.end();
     }
-
-    res.writeHead(404);
-    res.end();
 });
 
-const wss = new WebSocket.Server({ server });
+// Create WebSocket server attached to the HTTP server
+const wss = new WebSocket.Server({
+    server: httpServer,
+    maxPayload: MAX_PAYLOAD_BYTES
+});
 
-console.log(`[OpenSync Server] Starting on port ${PORT}...`);
+// Start listening
+httpServer.listen(PORT, () => {
+    info(`Listening on port ${PORT}`);
+});
 
-// Generate random room code
+// Generate an unguessable room code
 function generateRoomCode() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code;
-    do {
-        code = '';
+    for (let attempt = 0; attempt < 100; attempt++) {
+        let code = '';
         for (let i = 0; i < 6; i++) {
-            code += chars.charAt(Math.floor(Math.random() * chars.length));
+            code += ROOM_CODE_ALPHABET.charAt(crypto.randomInt(0, ROOM_CODE_ALPHABET.length));
         }
-    } while (rooms.has(code));
-    return code;
+        if (!rooms.has(code)) return code;
+    }
+
+    // Practically impossible, but never return a duplicate.
+    throw new Error('Failed to generate a unique room code');
 }
 
-// Send message to a client
 function sendToClient(ws, type, payload = {}) {
     if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({
-            type: type,
-            payload: payload,
+            type,
+            payload,
             timestamp: Date.now()
         }));
     }
 }
 
-// Broadcast to all clients in a room except sender
 function broadcastToRoom(roomCode, type, payload, excludeWs = null) {
     const room = rooms.get(roomCode);
     if (!room) return;
@@ -75,530 +124,863 @@ function broadcastToRoom(roomCode, type, payload, excludeWs = null) {
     });
 }
 
+function participantCount(room) {
+    return room.clients.size + room.pendingDisconnects.size;
+}
+
+function identityFor(clientData) {
+    if (clientData.clientId) return `client:${clientData.clientId}`;
+    return `legacy:${clientData.username}`;
+}
+
+function sanitizeUsername(value, fallback = 'Guest') {
+    if (typeof value !== 'string') return fallback;
+    const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    return cleaned.substring(0, MAX_USERNAME_LENGTH) || fallback;
+}
+
+function sanitizeClientId(value) {
+    if (typeof value !== 'string') return null;
+    const cleaned = value.trim();
+    if (!/^[A-Za-z0-9_-]{8,80}$/.test(cleaned)) return null;
+    return cleaned;
+}
+
+function sanitizePlatform(value) {
+    return typeof value === 'string' && VALID_PLATFORMS.has(value) ? value : null;
+}
+
+function sanitizeRoomCode(value) {
+    if (typeof value !== 'string') return null;
+    const code = value.trim().toUpperCase();
+    return ROOM_CODE_RE.test(code) ? code : null;
+}
+
+function sanitizeTime(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+        ? Math.min(value, 60 * 60 * 24 * 30) // 30 days
+        : null;
+}
+
+function sanitizeUrl(value) {
+    if (typeof value !== 'string' || value.length > MAX_URL_LENGTH) return null;
+
+    try {
+        const url = new URL(value);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        return url.href;
+    } catch (error) {
+        return null;
+    }
+}
+
+function sanitizePlaybackRate(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 1;
+    return Math.min(Math.max(value, 0.25), 4);
+}
+
+function getEffectiveVideoState(room) {
+    if (!room.videoState) return null;
+
+    const state = { ...room.videoState };
+    if (state.isPlaying) {
+        const elapsed = Math.max(0, Date.now() - (state.lastUpdated || Date.now())) / 1000;
+        state.currentTime = (Number(state.currentTime) || 0) + elapsed;
+    }
+    delete state.lastUpdated;
+    return state;
+}
+
+function clearRoomReadyTimeout(room) {
+    if (room.readyTimeout) {
+        clearTimeout(room.readyTimeout);
+        room.readyTimeout = null;
+    }
+}
+
+function clearRoomDeleteTimeout(room) {
+    if (room.deleteTimeout) {
+        clearTimeout(room.deleteTimeout);
+        room.deleteTimeout = null;
+    }
+}
+
+function scheduleRoomDeletion(room) {
+    if (room.deleteTimeout) return;
+    if (room.clients.size > 0 || room.pendingDisconnects.size > 0) return;
+
+    room.deleteTimeout = setTimeout(() => {
+        room.deleteTimeout = null;
+        if (!rooms.has(room.code)) return;
+        if (room.clients.size === 0 && room.pendingDisconnects.size === 0) {
+            rooms.delete(room.code);
+            clearRoomReadyTimeout(room);
+            info(`Room ${room.code} deleted (empty)`);
+        }
+    }, EMPTY_ROOM_TTL_MS);
+
+    if (room.deleteTimeout.unref) room.deleteTimeout.unref();
+}
+
+function cancelRoomDeletion(room) {
+    if (room.deleteTimeout) {
+        clearRoomDeleteTimeout(room);
+        debug(`Room ${room.code} deletion cancelled`);
+    }
+}
+
+function chooseNewHost(room, reason) {
+    if (room.clients.size === 0) {
+        room.host = null;
+        room.hostIdentity = null;
+        return;
+    }
+
+    const next = [...room.clients.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0];
+    room.clients.forEach((client) => {
+        client.isHost = client === next;
+    });
+
+    room.host = next.ws;
+    room.hostIdentity = identityFor(next);
+
+    debug(`New host for ${room.code}: ${next.username} (${reason})`);
+
+    broadcastToRoom(room.code, 'HOST_CHANGED', {
+        username: next.username,
+        participantId: next.participantId,
+        isHost: true,
+        participants: participantCount(room),
+        reason
+    });
+}
+
+function clearClientData(clientData) {
+    clientData.roomCode = null;
+    clientData.username = null;
+    clientData.clientId = null;
+    clientData.participantId = null;
+    clientData.isHost = false;
+    clientData.currentUrl = null;
+    clientData.isReady = true;
+    clientData.isNavigating = false;
+
+    if (clientData.navigationTimer) {
+        clearTimeout(clientData.navigationTimer);
+        clientData.navigationTimer = null;
+    }
+}
+
+function markAllNotReady(room, readyWs) {
+    room.clients.forEach((client) => {
+        client.isReady = client.ws === readyWs;
+    });
+}
+
+function countReady(room) {
+    let ready = 0;
+    let total = 0;
+    room.clients.forEach((client) => {
+        total++;
+        if (client.isReady) ready++;
+    });
+    return { ready, total };
+}
+
+function maybeFinishReady(room) {
+    if (!room.pendingSync) return;
+
+    const { ready, total } = countReady(room);
+    if (total > 0 && ready === total) {
+        finishReady(room, false, 'all-ready');
+    } else if (total > 0) {
+        room.clients.forEach((client) => {
+            sendToClient(client.ws, 'WAITING_FOR_OTHERS', { ready, total });
+        });
+    }
+}
+
+function finishReady(room, forced, reason) {
+    if (!room.pendingSync) return;
+
+    clearRoomReadyTimeout(room);
+
+    const pending = room.pendingSync;
+    room.pendingSync = null;
+
+    const syncTime = sanitizeTime(pending.currentTime) ?? 0;
+    room.videoState = {
+        currentTime: syncTime,
+        isPlaying: true,
+        playbackRate: 1,
+        lastUpdated: Date.now()
+    };
+
+    room.clients.forEach((client) => {
+        client.isReady = true;
+        client.isNavigating = false;
+    });
+
+    const { total } = countReady(room);
+    debug(`ALL_READY for ${room.code} at ${syncTime}s (${reason}, forced=${forced})`);
+
+    broadcastToRoom(room.code, 'ALL_READY', {
+        currentTime: syncTime,
+        isPlaying: true,
+        participants: total,
+        forced
+    });
+}
+
+function scheduleReadyTimeout(room) {
+    clearRoomReadyTimeout(room);
+    room.readyTimeout = setTimeout(() => {
+        room.readyTimeout = null;
+        if (room.pendingSync) {
+            info(`Room ${room.code} readiness timeout; forcing sync`);
+            finishReady(room, true, 'timeout');
+        }
+    }, READY_TIMEOUT_MS);
+
+    if (room.readyTimeout.unref) room.readyTimeout.unref();
+}
+
+function startPendingSync(room, syncTime) {
+    clearRoomReadyTimeout(room);
+
+    room.pendingSync = {
+        currentTime: syncTime,
+        startedAt: Date.now()
+    };
+
+    room.videoState = {
+        currentTime: syncTime,
+        isPlaying: false,
+        playbackRate: 1,
+        lastUpdated: Date.now()
+    };
+
+    // Every participant, including the sender, must confirm that its player
+    // has loaded the new content before the room starts playing.
+    markAllNotReady(room, null);
+    scheduleReadyTimeout(room);
+}
+
+function leaveCurrentRoom(clientData, isExplicitLeave, reason = 'leave') {
+    const roomCode = clientData.roomCode;
+    if (!roomCode) {
+        clearClientData(clientData);
+        return;
+    }
+
+    const room = rooms.get(roomCode);
+    if (!room) {
+        clearClientData(clientData);
+        return;
+    }
+
+    const clientInRoom = room.clients.get(clientData.ws);
+    if (!clientInRoom) {
+        // This socket was already replaced by a reconnecting session.
+        clearClientData(clientData);
+        return;
+    }
+
+    const wasHost = clientData.isHost;
+    const username = clientData.username;
+    const identity = identityFor(clientData);
+
+    room.clients.delete(clientData.ws);
+
+    if (room.pendingDisconnects.has(identity)) {
+        const pending = room.pendingDisconnects.get(identity);
+        clearTimeout(pending.timeout);
+        room.pendingDisconnects.delete(identity);
+    }
+
+    if (isExplicitLeave) {
+        broadcastToRoom(roomCode, 'USER_LEFT', {
+            username,
+            participants: participantCount(room)
+        });
+    }
+
+    if (wasHost) {
+        chooseNewHost(room, isExplicitLeave ? 'host-left' : 'host-disconnected');
+    }
+
+    maybeFinishReady(room);
+
+    if (room.clients.size === 0 && room.pendingDisconnects.size === 0) {
+        scheduleRoomDeletion(room);
+    }
+
+    clearClientData(clientData);
+}
+
+function expirePendingDisconnect(room, identity) {
+    const pending = room.pendingDisconnects.get(identity);
+    if (!pending) return;
+
+    room.pendingDisconnects.delete(identity);
+
+    broadcastToRoom(room.code, 'USER_LEFT', {
+        username: pending.username,
+        participants: participantCount(room)
+    });
+
+    if (pending.wasHost) {
+        chooseNewHost(room, 'host-timeout');
+    }
+
+    maybeFinishReady(room);
+
+    if (room.clients.size === 0 && room.pendingDisconnects.size === 0) {
+        scheduleRoomDeletion(room);
+    }
+}
+
+function handleDisconnect(clientData) {
+    const roomCode = clientData.roomCode;
+    if (!roomCode) return;
+
+    const room = rooms.get(roomCode);
+    if (!room) {
+        clearClientData(clientData);
+        return;
+    }
+
+    const clientInRoom = room.clients.get(clientData.ws);
+    if (!clientInRoom) {
+        // Already replaced by a reconnecting socket.
+        clearClientData(clientData);
+        return;
+    }
+
+    const username = clientData.username;
+    const identity = identityFor(clientData);
+    const wasHost = clientData.isHost;
+
+    room.clients.delete(clientData.ws);
+
+    // If another connection with the same identity is already present, this was
+    // a stale socket and should not be added to the pending list.
+    for (const client of room.clients.values()) {
+        if (identityFor(client) === identity) {
+            clearClientData(clientData);
+            return;
+        }
+    }
+
+    if (room.pendingDisconnects.has(identity)) {
+        clearTimeout(room.pendingDisconnects.get(identity).timeout);
+    }
+
+    const pending = {
+        username,
+        wasHost,
+        timeout: null,
+        disconnectedAt: Date.now()
+    };
+
+    pending.timeout = setTimeout(() => {
+        expirePendingDisconnect(room, identity);
+    }, RECONNECT_GRACE_MS);
+    if (pending.timeout.unref) pending.timeout.unref();
+
+    room.pendingDisconnects.set(identity, pending);
+    debug(`${username} disconnected from ${room.code}; grace period started`);
+
+    maybeFinishReady(room);
+    clearClientData(clientData);
+}
+
 // Handle new connection
 wss.on('connection', (ws) => {
-    console.log('[OpenSync Server] New client connected');
+    if (wss.clients.size > MAX_TOTAL_CLIENTS) {
+        ws.close(1013, 'Server at capacity');
+        return;
+    }
 
-    // Heartbeat setup
+    debug('New client connected');
+
     ws.isAlive = true;
     ws.on('pong', () => {
         ws.isAlive = true;
     });
 
-    let clientData = {
-        ws: ws,
+    const clientData = {
+        ws,
         roomCode: null,
         username: null,
+        clientId: null,
+        participantId: null,
         isHost: false,
-        currentUrl: null, // Track client's current URL to prevent video command relay during transitions
-        isNavigating: false, // True when client just sent URL_CHANGE (in transition)
-        isReady: true // Track if client's video is ready to play (for sync on URL change)
+        currentUrl: null,
+        isNavigating: false,
+        navigationTimer: null,
+        isReady: true,
+        joinedAt: Date.now(),
+        rateWindowStartedAt: Date.now(),
+        rateCount: 0,
+        joinAttempts: 0
     };
 
-    // Handle messages
     ws.on('message', (data) => {
+        ws.isAlive = true;
+
+        if (!checkRateLimit(ws, clientData)) return;
+
         try {
             const message = JSON.parse(data.toString());
+            if (!message || typeof message.type !== 'string') return;
             handleMessage(ws, clientData, message);
         } catch (error) {
-            console.error('[OpenSync Server] Failed to parse message:', error);
+            debug('Failed to parse message:', error.message);
         }
     });
 
-    // Handle disconnect
     ws.on('close', () => {
-        console.log('[OpenSync Server] Client disconnected');
         handleDisconnect(clientData);
     });
 
     ws.on('error', (error) => {
-        console.error('[OpenSync Server] WebSocket error:', error);
+        debug('WebSocket error:', error.message);
     });
 });
 
-// Heartbeat interval (60s)
+function checkRateLimit(ws, clientData) {
+    const now = Date.now();
+
+    if (now - clientData.rateWindowStartedAt > RATE_WINDOW_MS) {
+        clientData.rateWindowStartedAt = now;
+        clientData.rateCount = 0;
+    }
+
+    clientData.rateCount++;
+    if (clientData.rateCount > MAX_MESSAGES_PER_WINDOW) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Rate limit exceeded' });
+        ws.close(4008, 'Rate limit exceeded');
+        return false;
+    }
+
+    return true;
+}
+
 const interval = setInterval(() => {
     wss.clients.forEach((ws) => {
         if (ws.isAlive === false) {
-            console.log('[OpenSync Server] Terminating inactive client');
+            debug('Terminating inactive client');
             return ws.terminate();
         }
 
         ws.isAlive = false;
         ws.ping();
     });
-}, 60000); // Increased to 60s to prevent random disconnects
+}, HEARTBEAT_INTERVAL_MS);
 
 wss.on('close', () => {
     clearInterval(interval);
 });
 
-// Handle incoming messages
+wss.on('error', (error) => {
+    console.error('[OpenSync Server] WebSocket server error:', error);
+});
+
 function handleMessage(ws, clientData, message) {
     const { type, payload } = message;
+    const safePayload = payload && typeof payload === 'object' ? payload : {};
 
-    console.log('[OpenSync Server] Received:', type);
+    debug('Received:', type);
 
     switch (type) {
         case 'CREATE_ROOM':
-            handleCreateRoom(ws, clientData, payload);
+            handleCreateRoom(ws, clientData, safePayload);
             break;
 
         case 'JOIN_ROOM':
-            handleJoinRoom(ws, clientData, payload);
+            handleJoinRoom(ws, clientData, safePayload);
             break;
 
         case 'LEAVE_ROOM':
-            handleLeaveRoom(clientData, true); // true = explicit leave (no grace period)
+            leaveCurrentRoom(clientData, true, 'explicit-leave');
             break;
 
         case 'PLAY':
         case 'PAUSE':
         case 'SEEK':
         case 'BUFFER':
-            handleVideoControl(clientData, type, payload);
+            handleVideoControl(clientData, type, safePayload);
             break;
 
         case 'SYNC':
-            handleSync(clientData, payload);
+            handleSync(clientData, safePayload);
             break;
 
         case 'SYNC_REQUEST':
-            handleSyncRequest(clientData, payload);
+            handleSyncRequest(clientData);
             break;
 
         case 'CHAT':
-            handleChat(clientData, payload);
+            handleChat(clientData, safePayload);
             break;
 
         case 'URL_CHANGE':
-            handleUrlChange(clientData, payload);
+            handleUrlChange(clientData, safePayload);
             break;
 
         case 'VIDEO_READY':
-            handleVideoReady(clientData, payload);
+            handleVideoReady(clientData);
             break;
 
         case 'FORCE_SYNC':
-            handleForceSync(clientData, payload);
+            handleForceSync(clientData, safePayload);
             break;
 
         case 'PING':
-            ws.isAlive = true;
             sendToClient(ws, 'PONG', {});
             break;
 
         default:
-            console.log('[OpenSync Server] Unknown message type:', type);
+            debug('Unknown message type:', type);
     }
 }
 
-// Create a new room
 function handleCreateRoom(ws, clientData, payload) {
-    const roomCode = generateRoomCode();
-    const username = payload.username || 'Host';
-    const platform = payload.platform || null;
+    if (wss.clients.size > MAX_TOTAL_CLIENTS) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Server is at capacity' });
+        ws.close(1013, 'Server at capacity');
+        return;
+    }
 
-    // Create room
-    rooms.set(roomCode, {
+    if (rooms.size >= MAX_ROOMS) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Server is at capacity' });
+        return;
+    }
+
+    if (clientData.roomCode) {
+        leaveCurrentRoom(clientData, true, 'create-room');
+    }
+
+    const roomCode = generateRoomCode();
+    const username = sanitizeUsername(payload.username, 'Host');
+    const platform = sanitizePlatform(payload.platform);
+    const clientId = sanitizeClientId(payload.clientId);
+
+    const room = {
         code: roomCode,
         host: ws,
+        hostIdentity: null,
         clients: new Map(),
+        pendingDisconnects: new Map(),
         videoState: null,
         currentUrl: null,
-        platform: platform,
-        createdAt: Date.now()
-    });
+        platform,
+        pendingSync: null,
+        readyTimeout: null,
+        deleteTimeout: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+    };
 
-    // Add client to room as host
     clientData.roomCode = roomCode;
     clientData.username = username;
+    clientData.clientId = clientId;
+    clientData.participantId = crypto.randomUUID();
     clientData.isHost = true;
+    clientData.joinedAt = Date.now();
+    clientData.isReady = true;
 
-    const room = rooms.get(roomCode);
+    room.hostIdentity = identityFor(clientData);
     room.clients.set(ws, clientData);
+    rooms.set(roomCode, room);
 
-    console.log(`[OpenSync Server] Room ${roomCode} created by ${username} (platform: ${platform || 'generic'})`);
+    info(`Room ${roomCode} created (platform: ${platform || 'generic'})`);
 
-    // Send confirmation
     sendToClient(ws, 'ROOM_CREATED', {
-        roomCode: roomCode,
+        roomCode,
         participants: 1,
-        platform: platform
+        platform,
+        isHost: true,
+        participantId: clientData.participantId,
+        videoState: null
     });
 }
 
-// Join an existing room
 function handleJoinRoom(ws, clientData, payload) {
-    if (!payload.roomCode || typeof payload.roomCode !== 'string') {
+    const roomCode = sanitizeRoomCode(payload.roomCode);
+    if (!roomCode) {
         sendToClient(ws, 'ROOM_ERROR', { message: 'Invalid room code' });
         return;
     }
 
-    const roomCode = payload.roomCode.toUpperCase();
-    const username = payload.username || 'Guest';
+    const username = sanitizeUsername(payload.username, 'Guest');
+    const clientId = sanitizeClientId(payload.clientId);
 
-    // Check if room exists
-    const room = rooms.get(roomCode);
-    if (!room) {
-        sendToClient(ws, 'ROOM_ERROR', {
-            message: 'Room not found'
-        });
+    // Limit repeated join attempts from a single connection.
+    clientData.joinAttempts++;
+    if (clientData.joinAttempts > 20) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Too many join attempts' });
+        ws.close(4008, 'Too many join attempts');
         return;
     }
 
-    // Add client to room
-    // Clear deletion timeout if it exists (room is active again)
-    if (room.deleteTimeout) {
-        clearTimeout(room.deleteTimeout);
-        room.deleteTimeout = null;
-        console.log(`[OpenSync Server] Room ${roomCode} deletion cancelled (user joined)`);
+    const room = rooms.get(roomCode);
+    if (!room) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Room not found' });
+        return;
     }
 
-    // Check if this user is reconnecting after a redirect/navigation (within grace period)
-    let isReconnection = false;
-    if (room.pendingDisconnects && room.pendingDisconnects.has(username)) {
-        const pendingData = room.pendingDisconnects.get(username);
-        clearTimeout(pendingData.timeout);
-        room.pendingDisconnects.delete(username);
-        isReconnection = true;
-        console.log(`[OpenSync Server] ${username} reconnected within grace period (navigation)`);
-        
-        // Restore host status if they were the host
-        if (pendingData.wasHost) {
-            clientData.isHost = true;
-            room.host = ws;
+    if (room.clients.size >= MAX_CLIENTS_PER_ROOM && clientData.roomCode !== roomCode) {
+        sendToClient(ws, 'ROOM_ERROR', { message: 'Room is full' });
+        return;
+    }
+
+    // Joining the room we are already in: make the request idempotent.
+    if (clientData.roomCode === roomCode) {
+        if (!clientData.participantId) {
+            clientData.participantId = crypto.randomUUID();
         }
+
+        sendToClient(ws, 'ROOM_JOINED', {
+            roomCode,
+            participants: participantCount(room),
+            currentUrl: room.currentUrl,
+            platform: room.platform,
+            isHost: clientData.isHost,
+            isReconnection: true,
+            username: clientData.username,
+            participantId: clientData.participantId,
+            pendingSync: !!room.pendingSync
+        });
+
+        const state = getEffectiveVideoState(room);
+        if (state) sendToClient(ws, 'SYNC', state);
+        return;
     }
 
-    // Cleanup existing sessions for this username (prevent duplicates on reload)
+    // One socket = one room.
+    if (clientData.roomCode) {
+        leaveCurrentRoom(clientData, true, 'join-other-room');
+    }
+
+    cancelRoomDeletion(room);
+
+    const identity = clientId ? `client:${clientId}` : `legacy:${username}`;
+    let isReconnection = false;
+    let wasHost = false;
+
+    // Reconnection within the grace period.
+    const pending = room.pendingDisconnects.get(identity);
+    if (pending) {
+        clearTimeout(pending.timeout);
+        room.pendingDisconnects.delete(identity);
+        isReconnection = true;
+        wasHost = pending.wasHost;
+        debug(`${username} reconnected to ${roomCode} within grace period`);
+    }
+
+    // A still-open duplicate connection for the same client identity is a
+    // replacement, not a second participant. Close the old socket.
+    let replaced = null;
     for (const [existingWs, existingClient] of room.clients.entries()) {
-        if (existingClient.username === username && existingWs !== ws) {
-            console.log(`[OpenSync Server] Removing duplicate session for ${username}`);
-            // Remove from room map but don't broadcast leave yet (we'll just replace)
+        if (identityFor(existingClient) === identity && existingWs !== ws) {
+            replaced = existingClient;
             room.clients.delete(existingWs);
-            // Close old socket
             if (existingWs.readyState === WebSocket.OPEN) {
-                existingWs.close(); // This might trigger onClose -> handleLeave, so we need to be careful
+                existingWs.close(4001, 'Session replaced');
             }
+            if (replaced.isHost) wasHost = true;
+            isReconnection = true;
+            break;
         }
     }
 
     clientData.roomCode = roomCode;
     clientData.username = username;
-    if (!isReconnection) {
-        clientData.isHost = false;
+    clientData.clientId = clientId;
+    clientData.participantId = crypto.randomUUID();
+    clientData.isHost = wasHost;
+    clientData.currentUrl = null;
+    clientData.isReady = room.pendingSync ? false : true;
+    clientData.isNavigating = false;
+    clientData.joinedAt = Date.now();
+
+    if (clientData.navigationTimer) {
+        clearTimeout(clientData.navigationTimer);
+        clientData.navigationTimer = null;
     }
 
     room.clients.set(ws, clientData);
+    room.updatedAt = Date.now();
+    clientData.joinAttempts = 0;
 
-    const participantCount = room.clients.size + (room.pendingDisconnects ? room.pendingDisconnects.size : 0);
+    if (wasHost) {
+        room.host = ws;
+        room.hostIdentity = identity;
+    }
 
-    console.log(`[OpenSync Server] ${username} ${isReconnection ? 'reconnected to' : 'joined'} room ${roomCode} (${participantCount} participants)`);
+    // If the room has no live host and no host in its reconnect grace period,
+    // the first client back becomes the host. This covers a host who reloads
+    // after the grace period while the otherwise empty room is still alive.
+    let assignedHost = false;
+    const liveHost = room.host && room.host.readyState === WebSocket.OPEN;
+    const hostPending = [...room.pendingDisconnects.values()].some((pending) => pending.wasHost);
+    if (!clientData.isHost && !liveHost && !hostPending) {
+        clientData.isHost = true;
+        room.host = ws;
+        room.hostIdentity = identity;
+        assignedHost = true;
+    }
 
-    // Send confirmation to joiner
+    const participants = participantCount(room);
+
     sendToClient(ws, 'ROOM_JOINED', {
-        roomCode: roomCode,
-        participants: participantCount,
+        roomCode,
+        participants,
         currentUrl: room.currentUrl,
         platform: room.platform,
-        isReconnection: isReconnection
+        isHost: clientData.isHost,
+        isReconnection,
+        username,
+        participantId: clientData.participantId,
+        pendingSync: !!room.pendingSync
     });
 
-    // Only notify others if this is NOT a reconnection (to avoid leave/join spam during navigation)
     if (!isReconnection) {
         broadcastToRoom(roomCode, 'USER_JOINED', {
-            username: username,
-            participants: participantCount
+            username,
+            participantId: clientData.participantId,
+            participants
         }, ws);
     }
 
-    // Send current video state if available
-    if (room.videoState) {
-        sendToClient(ws, 'SYNC', room.videoState);
+    if (assignedHost) {
+        broadcastToRoom(roomCode, 'HOST_CHANGED', {
+            username,
+            participantId: clientData.participantId,
+            isHost: true,
+            participants,
+            reason: 'host-missing'
+        }, ws);
     }
+
+    const state = getEffectiveVideoState(room);
+    if (state) {
+        sendToClient(ws, 'SYNC', state);
+    }
+
+    debug(`${username} joined ${roomCode} (${participants} participants, reconnection=${isReconnection}, host=${clientData.isHost})`);
 }
 
-// Leave room
-function handleLeaveRoom(clientData, isExplicitLeave = false) {
-    const { roomCode, username, ws } = clientData;
-
-    if (!roomCode) return;
-
-    const room = rooms.get(roomCode);
-    if (!room) return;
-
-    // Check if this client is still in the room (might have been replaced by reconnection)
-    const clientInRoom = room.clients.get(ws);
-    if (!clientInRoom) {
-        // This client was already removed (likely replaced by a reconnecting session)
-        // Don't add to pendingDisconnects or broadcast leave
-        console.log(`[OpenSync Server] Client ${username} already removed from room (likely reconnected)`);
-        clientData.roomCode = null;
-        clientData.username = null;
-        clientData.isHost = false;
-        return;
-    }
-
-    // Remove client from active clients
-    room.clients.delete(ws);
-    
-    // Check if a client with the same username is already in the room (reconnected)
-    // If so, this is the old session being cleaned up - don't add to pendingDisconnects
-    let hasReconnected = false;
-    for (const [existingWs, existingClient] of room.clients.entries()) {
-        if (existingClient.username === username) {
-            hasReconnected = true;
-            console.log(`[OpenSync Server] ${username} already reconnected, not adding to pendingDisconnects`);
-            break;
-        }
-    }
-    
-    if (hasReconnected) {
-        // Client already reconnected, just clean up
-        clientData.roomCode = null;
-        clientData.username = null;
-        clientData.isHost = false;
-        return;
-    }
-
-    // If this is NOT an explicit leave (i.e., disconnect due to navigation/refresh),
-    // add the user to pending disconnects with a grace period
-    // This allows them to reconnect without triggering leave/join messages
-    const RECONNECT_GRACE_PERIOD = 30 * 1000; // 30 seconds grace period for navigation
-    
-    if (!isExplicitLeave && username) {
-        // Initialize pendingDisconnects map if needed
-        if (!room.pendingDisconnects) {
-            room.pendingDisconnects = new Map();
-        }
-        
-        // Clear any existing pending disconnect for this user
-        if (room.pendingDisconnects.has(username)) {
-            clearTimeout(room.pendingDisconnects.get(username).timeout);
-        }
-        
-        console.log(`[OpenSync Server] ${username} disconnected from room ${roomCode} (grace period: ${RECONNECT_GRACE_PERIOD/1000}s)`);
-        
-        // Add to pending disconnects with a timeout
-        const timeoutId = setTimeout(() => {
-            // Grace period expired - now actually remove the user
-            if (room.pendingDisconnects && room.pendingDisconnects.has(username)) {
-                room.pendingDisconnects.delete(username);
-                
-                const effectiveParticipants = room.clients.size + (room.pendingDisconnects ? room.pendingDisconnects.size : 0);
-                
-                console.log(`[OpenSync Server] ${username} grace period expired, removed from room ${roomCode} (${effectiveParticipants} remaining)`);
-                
-                // Notify remaining clients
-                if (room.clients.size > 0) {
-                    broadcastToRoom(roomCode, 'USER_LEFT', {
-                        username: username,
-                        participants: effectiveParticipants
-                    });
-                }
-                
-                // If the disconnected user was host, assign new host
-                if (clientData.isHost && room.clients.size > 0) {
-                    const newHost = room.clients.values().next().value;
-                    newHost.isHost = true;
-                    room.host = newHost.ws;
-                    console.log(`[OpenSync Server] New host assigned: ${newHost.username}`);
-                }
-                
-                // Check if room should be deleted
-                if (room.clients.size === 0 && room.pendingDisconnects.size === 0) {
-                    console.log(`[OpenSync Server] Room ${roomCode} is empty. Scheduling deletion in 2 minutes...`);
-                    if (room.deleteTimeout) clearTimeout(room.deleteTimeout);
-                    
-                    room.deleteTimeout = setTimeout(() => {
-                        if (rooms.has(roomCode)) {
-                            const r = rooms.get(roomCode);
-                            if (r.clients.size === 0 && (!r.pendingDisconnects || r.pendingDisconnects.size === 0)) {
-                                rooms.delete(roomCode);
-                                console.log(`[OpenSync Server] Room ${roomCode} deleted (expired grace period)`);
-                            }
-                        }
-                    }, 2 * 60 * 1000); // 2 minutes
-                }
-            }
-        }, RECONNECT_GRACE_PERIOD);
-        
-        room.pendingDisconnects.set(username, {
-            timeout: timeoutId,
-            wasHost: clientData.isHost,
-            disconnectedAt: Date.now()
-        });
-        
-    } else {
-        // Explicit leave - immediately remove without grace period
-        const participantCount = room.clients.size + (room.pendingDisconnects ? room.pendingDisconnects.size : 0);
-        
-        console.log(`[OpenSync Server] ${username} explicitly left room ${roomCode} (${participantCount} remaining)`);
-        
-        // Clear from pending disconnects if present
-        if (room.pendingDisconnects && room.pendingDisconnects.has(username)) {
-            clearTimeout(room.pendingDisconnects.get(username).timeout);
-            room.pendingDisconnects.delete(username);
-        }
-
-        // If room is empty, set a timeout to delete it
-        if (participantCount === 0) {
-            console.log(`[OpenSync Server] Room ${roomCode} is empty. Scheduling deletion in 2 minutes...`);
-            if (room.deleteTimeout) clearTimeout(room.deleteTimeout);
-
-            room.deleteTimeout = setTimeout(() => {
-                if (rooms.has(roomCode)) {
-                    const r = rooms.get(roomCode);
-                    if (r.clients.size === 0 && (!r.pendingDisconnects || r.pendingDisconnects.size === 0)) {
-                        rooms.delete(roomCode);
-                        console.log(`[OpenSync Server] Room ${roomCode} deleted (expired grace period)`);
-                    }
-                }
-            }, 2 * 60 * 1000); // 2 minutes
-        } else {
-            // Notify remaining clients
-            broadcastToRoom(roomCode, 'USER_LEFT', {
-                username: username,
-                participants: participantCount
-            });
-
-            // If host left, assign new host
-            if (clientData.isHost && room.clients.size > 0) {
-                const newHost = room.clients.values().next().value;
-                newHost.isHost = true;
-                room.host = newHost.ws;
-                console.log(`[OpenSync Server] New host assigned: ${newHost.username}`);
-            }
-        }
-    }
-
-    // Clear client data
-    clientData.roomCode = null;
-    clientData.username = null;
-    clientData.isHost = false;
-}
-
-// Handle video control commands
 function handleVideoControl(clientData, type, payload) {
-    const { roomCode, username, ws } = clientData;
-
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     if (!room) return;
 
-    // Ignore video commands from clients who are navigating (changing videos)
-    // This prevents stale video events from old video being relayed
     if (clientData.isNavigating) {
-        console.log(`[OpenSync Server] Ignoring ${type} from ${username} (client is navigating)`);
+        debug(`Ignoring ${type} from ${clientData.username} (navigating)`);
         return;
     }
 
-    console.log(`[OpenSync Server] ${type} from ${username} at ${payload.currentTime}${payload.isPlaying !== undefined ? ` (isPlaying: ${payload.isPlaying})` : ''}`);
+    if (room.pendingSync) {
+        debug(`Ignoring ${type} from ${clientData.username} (room loading new video)`);
+        return;
+    }
 
-    // Update room's video state
-    // For SEEK, preserve isPlaying from payload; for PLAY/PAUSE, derive from command type
-    // For BUFFER, if buffering=true, treat as pause
+    const currentTime = sanitizeTime(payload.currentTime);
+    if (currentTime === null) return;
+
+    const senderUrl = clientData.currentUrl || room.currentUrl;
+    if (room.currentUrl && senderUrl && senderUrl !== room.currentUrl) {
+        debug(`Ignoring ${type} from ${clientData.username} (different URL)`);
+        return;
+    }
+
     let isPlaying;
     if (type === 'SEEK') {
-        isPlaying = payload.isPlaying;
+        isPlaying = typeof payload.isPlaying === 'boolean'
+            ? payload.isPlaying
+            : !!room.videoState?.isPlaying;
     } else if (type === 'BUFFER') {
-        // If buffering, we are not playing
-        isPlaying = !payload.isBuffering;
+        isPlaying = payload.isBuffering !== true;
     } else {
         isPlaying = type === 'PLAY';
     }
 
     room.videoState = {
-        currentTime: payload.currentTime,
-        isPlaying: isPlaying,
+        currentTime,
+        isPlaying,
+        playbackRate: sanitizePlaybackRate(room.videoState?.playbackRate || 1),
         lastUpdated: Date.now()
     };
+    room.updatedAt = Date.now();
 
-    // Only broadcast to clients on the same URL (or clients without URL tracking)
-    // This prevents video commands from being relayed during URL transitions
-    const senderUrl = clientData.currentUrl || room.currentUrl;
-    
     room.clients.forEach((client) => {
-        if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN) {
-            // Skip clients who are navigating
-            if (client.isNavigating) {
-                console.log(`[OpenSync Server] Skipping ${type} to ${client.username} (navigating)`);
-                return;
-            }
-            
-            // Check if client is on the same URL (or URL unknown)
-            const clientUrl = client.currentUrl || room.currentUrl;
-            if (senderUrl && clientUrl && senderUrl !== clientUrl) {
-                console.log(`[OpenSync Server] Skipping ${type} to ${client.username} (different URL)`);
-                return;
-            }
-            
-            sendToClient(client.ws, type, {
-                currentTime: payload.currentTime,
-                isPlaying: isPlaying,
-                isBuffering: payload.isBuffering,
-                username: username
-            });
-        }
+        if (client.ws === clientData.ws || client.ws.readyState !== WebSocket.OPEN) return;
+        if (client.isNavigating) return;
+        if (room.currentUrl && client.currentUrl && room.currentUrl !== client.currentUrl) return;
+
+        sendToClient(client.ws, type, {
+            currentTime,
+            isPlaying,
+            isBuffering: payload.isBuffering,
+            username: clientData.username
+        });
     });
 }
 
-// Handle sync state updates
 function handleSync(clientData, payload) {
-    const { roomCode, ws, username } = clientData;
-
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     if (!room) return;
-    
-    // Ignore sync from clients who are navigating
-    if (clientData.isNavigating) {
-        console.log(`[OpenSync Server] Ignoring SYNC from ${username} (client is navigating)`);
+
+    if (clientData.isNavigating) return;
+    if (room.pendingSync) return;
+
+    const currentTime = sanitizeTime(payload.currentTime);
+    if (currentTime === null) return;
+
+    if (room.currentUrl && clientData.currentUrl && clientData.currentUrl !== room.currentUrl) {
         return;
     }
 
-    // Update room's video state
     room.videoState = {
-        currentTime: payload.currentTime,
-        isPlaying: payload.isPlaying,
-        playbackRate: payload.playbackRate || 1,
+        currentTime,
+        isPlaying: payload.isPlaying === true,
+        playbackRate: sanitizePlaybackRate(payload.playbackRate),
         lastUpdated: Date.now()
     };
+    room.updatedAt = Date.now();
 
-    // Only broadcast to clients on the same URL
-    const senderUrl = clientData.currentUrl || room.currentUrl;
-    
+    const state = getEffectiveVideoState(room);
     room.clients.forEach((client) => {
-        if (client.ws !== ws && client.ws.readyState === WebSocket.OPEN) {
-            // Skip clients who are navigating
-            if (client.isNavigating) {
-                return;
-            }
-            
-            // Check if client is on the same URL
-            const clientUrl = client.currentUrl || room.currentUrl;
-            if (senderUrl && clientUrl && senderUrl !== clientUrl) {
-                return;
-            }
-            
-            sendToClient(client.ws, 'SYNC', room.videoState);
-        }
+        if (client.ws === clientData.ws || client.ws.readyState !== WebSocket.OPEN) return;
+        if (client.isNavigating) return;
+        if (room.currentUrl && client.currentUrl && room.currentUrl !== client.currentUrl) return;
+        sendToClient(client.ws, 'SYNC', state);
     });
 }
 
-// Handle sync requests (from newly joined clients)
-function handleSyncRequest(clientData, payload) {
-    const { roomCode } = clientData;
-
+function handleSyncRequest(clientData) {
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     if (!room) return;
 
-    // Ask host to send current state
+    // Prefer the server's authoritative state. This works even if the host is
+    // temporarily disconnected or did not yet update its client-side host flag.
+    const state = getEffectiveVideoState(room);
+    if (state) {
+        sendToClient(clientData.ws, 'SYNC', state);
+        return;
+    }
+
     if (room.host && room.host.readyState === WebSocket.OPEN) {
         sendToClient(room.host, 'SYNC_REQUEST', {
             requestedBy: clientData.username
@@ -606,244 +988,235 @@ function handleSyncRequest(clientData, payload) {
     }
 }
 
-// Handle chat messages
 function handleChat(clientData, payload) {
-    const { roomCode, username, ws } = clientData;
-
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
-    if (!payload.text || typeof payload.text !== 'string') return;
+    if (typeof payload.text !== 'string') return;
 
-    const text = payload.text.substring(0, 500);
+    const text = payload.text.substring(0, MAX_CHAT_LENGTH);
+    if (!text.trim()) return;
 
-    console.log(`[OpenSync Server] Chat from ${username}: ${text}`);
+    const room = rooms.get(roomCode);
+    if (!room) return;
+
+    debug(`Chat in ${roomCode}`);
 
     broadcastToRoom(roomCode, 'CHAT', {
-        username: username,
-        text: text
-    }, ws);
+        username: clientData.username,
+        participantId: clientData.participantId,
+        text
+    }, clientData.ws);
 }
 
-// Handle URL changes
 function handleUrlChange(clientData, payload) {
-    const { roomCode, username, ws } = clientData;
-
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     if (!room) return;
 
-    // Check if this is just setting the initial room URL (no other clients to notify)
-    const isInitialUrlSet = !room.currentUrl || room.clients.size <= 1;
-    
-    // Check if URL actually changed
-    if (room.currentUrl === payload.url) {
-        console.log(`[OpenSync Server] URL unchanged, ignoring`);
+    // The room creator (or the transferred host) is the only authority allowed
+    // to change the video. This prevents a participant from redirecting the
+    // room to arbitrary content or phishing pages.
+    if (!clientData.isHost) {
+        sendToClient(clientData.ws, 'ACTION_DENIED', {
+            action: 'URL_CHANGE',
+            message: 'Only the host can change the video',
+            currentUrl: room.currentUrl,
+            platform: room.platform
+        });
         return;
     }
 
-    console.log(`[OpenSync Server] URL changed to ${payload.url} by ${username}`);
-    
-    // Mark client as navigating - their video events should be ignored temporarily
-    clientData.isNavigating = true;
-    clientData.currentUrl = payload.url;
-    
-    // Clear navigating flag after a delay (allow time for video transition)
-    setTimeout(() => {
-        clientData.isNavigating = false;
-    }, 3000);
-    
-    room.currentUrl = payload.url;
-    
-    // Mark OTHER clients as NOT ready - they need to load the new video
-    // The client who sent the URL_CHANGE is already on the correct page
-    // This triggers the "wait for all ready" sync mechanism
-    room.clients.forEach((client) => {
-        if (client.ws !== ws) {
-            client.isReady = false;
-        } else {
-            // The sender is already ready (they're on the page)
-            client.isReady = true;
-        }
-    });
-    
-    // Only store sync time and broadcast if there are other clients to notify
-    // For initial URL set, we don't need pendingSyncTime - use videoState instead
-    if (!isInitialUrlSet) {
-        // Store the sync time from the URL changer (they know where they are in the video)
-        room.pendingSyncTime = payload.currentTime || 0;
-        room.pendingSyncUser = username;
-        
-        console.log(`[OpenSync Server] Broadcasting URL change, pending sync at ${room.pendingSyncTime}s`);
+    const url = sanitizeUrl(payload.url);
+    if (!url) return;
 
-        // Broadcast to all other clients (they need to redirect/load)
-        broadcastToRoom(roomCode, 'URL_CHANGE', {
-            url: payload.url,
-            username: username,
-            syncTime: room.pendingSyncTime // Include sync time so they know where to seek
-        }, ws);
-    } else {
-        console.log(`[OpenSync Server] Initial URL set for room at ${payload.currentTime}s, no broadcast needed`);
-        // For initial set, update videoState directly so joining users get the right time
+    const platform = sanitizePlatform(payload.platform);
+    if (platform) room.platform = platform;
+
+    if (room.currentUrl === url) {
+        clientData.currentUrl = url;
+        clientData.isReady = true;
+        sendToClient(clientData.ws, 'URL_CHANGE_ACCEPTED', {
+            waitingForOthers: !!room.pendingSync,
+            syncTime: room.pendingSync ? room.pendingSync.currentTime : (room.videoState?.currentTime || 0)
+        });
+        maybeFinishReady(room);
+        return;
+    }
+
+    const isInitialUrlSet = room.clients.size <= 1;
+    const currentTime = sanitizeTime(payload.currentTime) ?? 0;
+
+    clientData.currentUrl = url;
+    clientData.isNavigating = true;
+    if (clientData.navigationTimer) clearTimeout(clientData.navigationTimer);
+    clientData.navigationTimer = setTimeout(() => {
+        clientData.isNavigating = false;
+        clientData.navigationTimer = null;
+    }, NAVIGATING_WINDOW_MS);
+    if (clientData.navigationTimer.unref) clientData.navigationTimer.unref();
+
+    room.currentUrl = url;
+    room.updatedAt = Date.now();
+
+    if (isInitialUrlSet) {
+        clearRoomReadyTimeout(room);
+        room.pendingSync = null;
         room.videoState = {
-            currentTime: payload.currentTime || 0,
+            currentTime,
             isPlaying: false,
+            playbackRate: 1,
             lastUpdated: Date.now()
         };
+        clientData.isReady = true;
+        debug(`Initial URL for ${roomCode}`);
+
+        room.clients.forEach((client) => {
+            if (client.ws !== clientData.ws) client.isReady = false;
+        });
+
+        sendToClient(clientData.ws, 'URL_CHANGE_ACCEPTED', {
+            waitingForOthers: false,
+            syncTime: currentTime
+        });
+        return;
     }
-}
 
-// Handle client reporting video is ready to play
-function handleVideoReady(clientData, payload) {
-    const { roomCode, username, ws } = clientData;
-
-    if (!roomCode) return;
-
-    const room = rooms.get(roomCode);
-    if (!room) return;
-
-    // Mark this client as ready
     clientData.isReady = true;
-    clientData.currentUrl = room.currentUrl; // Ensure URL is synced
-    
-    console.log(`[OpenSync Server] ${username} video is ready`);
-    
-    // Check if ALL clients are now ready
-    let allReady = true;
-    let readyCount = 0;
-    let totalCount = 0;
-    
+    startPendingSync(room, currentTime);
+
     room.clients.forEach((client) => {
-        totalCount++;
-        if (client.isReady) {
-            readyCount++;
+        if (client.ws === clientData.ws) {
+            // The sender is already on the new page in SPA navigation mode, but
+            // it still needs to confirm that the new player is ready.
         } else {
-            allReady = false;
+            sendToClient(client.ws, 'URL_CHANGE', {
+                url,
+                username: clientData.username,
+                platform: room.platform,
+                syncTime: currentTime
+            });
         }
     });
-    
-    console.log(`[OpenSync Server] Ready status: ${readyCount}/${totalCount}`);
-    
-    if (allReady && totalCount > 0) {
-        // All clients are ready! Send ALL_READY to sync and play
-        // Use pendingSyncTime if set (from URL change), otherwise use current videoState
-        let syncTime = room.pendingSyncTime ?? room.videoState?.currentTime;
-        
-        // If we still don't have a sync time and host is available, request their state first
-        if (syncTime === undefined || syncTime === null) {
-            if (room.host && room.host.readyState === WebSocket.OPEN) {
-                console.log(`[OpenSync Server] No sync time available, requesting state from host before ALL_READY`);
-                sendToClient(room.host, 'SYNC_REQUEST', {
-                    requestedBy: 'server',
-                    urgent: true
-                });
-                // Give host 2 seconds to respond, then send ALL_READY anyway
-                setTimeout(() => {
-                    const finalSyncTime = room.pendingSyncTime ?? room.videoState?.currentTime ?? 0;
-                    console.log(`[OpenSync Server] Broadcasting ALL_READY at ${finalSyncTime}s (after host request)`);
-                    room.clients.forEach((client) => {
-                        sendToClient(client.ws, 'ALL_READY', {
-                            currentTime: finalSyncTime,
-                            participants: totalCount
-                        });
-                    });
-                    room.pendingSyncTime = null;
-                    room.pendingSyncUser = null;
-                }, 2000);
-                return; // Exit early, ALL_READY will be sent after timeout
-            }
-            syncTime = 0; // Fallback if no host
-        }
-        
-        console.log(`[OpenSync Server] All ${totalCount} clients ready! Broadcasting ALL_READY at ${syncTime}s`);
-        
-        // Broadcast to ALL clients (including sender)
-        room.clients.forEach((client) => {
-            sendToClient(client.ws, 'ALL_READY', {
-                currentTime: syncTime,
-                participants: totalCount
-            });
-        });
-        
-        // Clear pending sync
-        room.pendingSyncTime = null;
-        room.pendingSyncUser = null;
-    } else {
-        // Notify all clients of loading progress
-        room.clients.forEach((client) => {
-            sendToClient(client.ws, 'WAITING_FOR_OTHERS', {
-                ready: readyCount,
-                total: totalCount
-            });
-        });
-    }
+
+    sendToClient(clientData.ws, 'URL_CHANGE_ACCEPTED', {
+        waitingForOthers: true,
+        syncTime: currentTime
+    });
+
+    debug(`URL changed in ${roomCode} (platform=${room.platform || 'generic'})`);
 }
 
-// Handle Force Sync
-function handleForceSync(clientData, payload) {
-    const { roomCode, username } = clientData;
-
+function handleVideoReady(clientData) {
+    const roomCode = clientData.roomCode;
     if (!roomCode) return;
 
     const room = rooms.get(roomCode);
     if (!room) return;
 
-    console.log(`[OpenSync Server] FORCE SYNC triggered by ${username} at ${payload.currentTime}s`);
+    clientData.isReady = true;
+    clientData.isNavigating = false;
+    if (clientData.navigationTimer) {
+        clearTimeout(clientData.navigationTimer);
+        clientData.navigationTimer = null;
+    }
+    clientData.currentUrl = room.currentUrl;
 
-    // Broadcast FORCE_SYNC to ALL clients (including sender, for confirmation/feedback)
+    if (!room.pendingSync) return;
+
+    maybeFinishReady(room);
+}
+
+function handleForceSync(clientData, payload) {
+    const roomCode = clientData.roomCode;
+    if (!roomCode) return;
+
+    const room = rooms.get(roomCode);
+    if (!room) return;
+
+    const currentTime = sanitizeTime(payload.currentTime);
+    if (currentTime === null) return;
+
+    clearRoomReadyTimeout(room);
+    room.pendingSync = null;
     room.clients.forEach((client) => {
-        if (client.ws.readyState === WebSocket.OPEN) {
-            sendToClient(client.ws, 'FORCE_SYNC', {
-                currentTime: payload.currentTime,
-                username: username
-            });
-        }
+        client.isReady = true;
+        client.isNavigating = false;
     });
 
-    // Also update server state
     room.videoState = {
-        currentTime: payload.currentTime,
-        isPlaying: true, // Force sync implies playing after sync
+        currentTime,
+        isPlaying: true,
+        playbackRate: 1,
         lastUpdated: Date.now()
     };
-}
+    room.updatedAt = Date.now();
 
-// Handle client disconnect
-function handleDisconnect(clientData) {
-    handleLeaveRoom(clientData);
+    debug(`Force sync in ${roomCode} at ${currentTime}s`);
+
+    room.clients.forEach((client) => {
+        if (client.ws.readyState !== WebSocket.OPEN) return;
+        sendToClient(client.ws, 'FORCE_SYNC', {
+            currentTime,
+            username: clientData.username
+        });
+    });
 }
 
 // Cleanup stale rooms periodically
 setInterval(() => {
-    const staleThreshold = 4 * 60 * 60 * 1000; // 4 hours
     const now = Date.now();
 
     rooms.forEach((room, code) => {
-        if (now - room.createdAt > staleThreshold && room.clients.size === 0) {
+        if (room.clients.size === 0 &&
+            room.pendingDisconnects.size === 0 &&
+            now - room.createdAt > ROOM_TTL_MS) {
+            clearRoomReadyTimeout(room);
+            clearRoomDeleteTimeout(room);
             rooms.delete(code);
-            console.log(`[OpenSync Server] Cleaned up stale room ${code}`);
+            info(`Cleaned up stale room ${code}`);
         }
     });
-}, 60 * 60 * 1000); // Every hour
+}, 60 * 60 * 1000);
 
-// Start the HTTP + WebSocket server
-server.listen(PORT, () => {
-    console.log(`[OpenSync Server] Ready and listening on port ${PORT}`);
-    console.log(`[OpenSync Server] HTTP health check: http://localhost:${PORT}/health`);
-    console.log(`[OpenSync Server] WebSocket URL: ws://localhost:${PORT}`);
+// Log server ready
+httpServer.on('listening', () => {
+    info('Ready');
+    info(`WebSocket URL: ws://localhost:${PORT}`);
+    info(`Health endpoint: http://localhost:${PORT}/health`);
 });
 
-// Handle server errors
-server.on('error', (error) => {
+httpServer.on('error', (error) => {
     console.error('[OpenSync Server] Server error:', error);
 });
 
-// Graceful shutdown
-process.on('SIGINT', () => {
-    console.log('\n[OpenSync Server] Shutting down...');
+process.on('unhandledRejection', (error) => {
+    console.error('[OpenSync Server] Unhandled rejection:', error);
+});
+
+function shutdown(signal) {
+    info(`${signal} received, shutting down...`);
+
+    wss.clients.forEach((ws) => {
+        try {
+            ws.close(1001, 'Server shutting down');
+        } catch (error) {
+            // Ignore
+        }
+    });
+
     wss.close(() => {
-        server.close(() => {
-            console.log('[OpenSync Server] Server closed');
+        httpServer.close(() => {
+            info('Server closed');
             process.exit(0);
         });
     });
-});
+
+    setTimeout(() => {
+        process.exit(1);
+    }, 5000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
