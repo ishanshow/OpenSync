@@ -20,10 +20,7 @@
           <path d="M 321 712 L 217 695 Q 197 692 204 711 L 238 810 Q 245 829 258 814 L 328 730 Q 341 715 321 712 Z" fill="currentColor"/>
           <path d="M 410 380 Q 410 330 453 355 L 687 487 Q 730 512 687 537 L 453 670 Q 410 695 410 645 Z" fill="currentColor"/>
         </svg>
-        <div class="logo-copy">
-          <span class="logo-text">OpenSync</span>
-          <span class="logo-tagline">Watch together</span>
-        </div>
+        <span class="logo-text">OpenSync</span>
       </div>
       <span class="version-badge">v1.3.0</span>
     </header>
@@ -122,15 +119,15 @@
                 <path d="M10 3C10 3 14 6 14 10C14 14 10 17 10 17" stroke="currentColor" stroke-width="1.5"/>
                 <path d="M3 10H17" stroke="currentColor" stroke-width="1.5"/>
               </svg>
-              <span>Global Mode</span>
+              <span>Global mode</span>
             </button>
           </div>
-          <p class="form-hint" id="globalModeHint" style="display: none;">Global Mode works on any site with embedded videos</p>
+          <p class="form-hint" id="globalModeHint" style="display: none;">Works on any site with an embedded video.</p>
         </div>
 
         <!-- Username Input -->
         <div class="form-group">
-          <label class="form-label" for="usernameInput">Display Name</label>
+          <label class="form-label" for="usernameInput">Display name</label>
           <input type="text" id="usernameInput" class="input" placeholder="Enter your name" maxlength="15" autocomplete="off">
         </div>
 
@@ -140,7 +137,7 @@
             <circle cx="9" cy="9" r="7" stroke="currentColor" stroke-width="1.5"/>
             <path d="M9 6V12M6 9H12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
-          <span>Create Room</span>
+          <span>Create room</span>
         </button>
 
         <!-- Divider -->
@@ -150,7 +147,7 @@
 
         <!-- Join Room -->
         <div class="join-row">
-          <input type="text" id="roomCodeInput" class="input input-code" placeholder="ROOM CODE" maxlength="6" autocomplete="off" spellcheck="false" aria-label="Room code">
+          <input type="text" id="roomCodeInput" class="input input-code" placeholder="Room code" maxlength="6" autocomplete="off" spellcheck="false" aria-label="Room code">
           <button type="button" id="joinRoomBtn" class="btn btn-secondary">
             <svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true">
               <path d="M11 4L16 9L11 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -167,7 +164,7 @@
         <div class="room-card">
           <div class="room-header">
             <div class="room-code-block">
-              <span class="label">Room Code</span>
+              <span class="label">Room code</span>
               <div class="code-row">
                 <span id="activeRoomCode" class="room-code">------</span>
                 <button type="button" id="copyCodeBtn" class="btn-icon" title="Copy to clipboard" aria-label="Copy room code">
@@ -199,7 +196,7 @@
         </div>
 
         <div class="active-name-row">
-          <label class="label" for="activeUsernameInput">Display Name</label>
+          <label class="label" for="activeUsernameInput">Display name</label>
           <input type="text" id="activeUsernameInput" class="input input-sm" placeholder="Your name" maxlength="15" autocomplete="off">
         </div>
 
@@ -209,7 +206,7 @@
             <path d="M12 6L16 9L12 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M7 9H16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
-          <span>Leave Room</span>
+          <span>Leave room</span>
         </button>
       </section>
     </main>

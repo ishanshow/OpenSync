@@ -64,7 +64,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         netflix: 'Netflix',
         primevideo: 'Prime Video',
         hotstar: 'Hotstar',
-        global: 'Global Mode'
+        global: 'Global mode'
     };
 
     const PLATFORM_URLS = {
@@ -416,7 +416,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         createRoomBtn.innerHTML = `<svg width="18" height="18" viewBox="0 0 18 18" fill="none">
             <circle cx="9" cy="9" r="7" stroke="currentColor" stroke-width="1.5"/>
             <path d="M9 6V12M6 9H12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-        </svg><span>Create Room</span>`;
+        </svg><span>Create room</span>`;
     });
 
     joinRoomBtn.addEventListener('click', async () => {
