@@ -17,6 +17,9 @@ const REDIRECT_ARTIFACT_PREFIXES = [
 ];
 
 function normalizeServerUrl(value) {
+    if (typeof OpenSyncProtocol !== 'undefined' && typeof OpenSyncProtocol.normalizeServerUrl === 'function') {
+        return OpenSyncProtocol.normalizeServerUrl(value);
+    }
     if (typeof value !== 'string') return null;
 
     let url = value.trim();
@@ -25,7 +28,7 @@ function normalizeServerUrl(value) {
     url = url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
 
     // Be forgiving for local development: "localhost:3000" becomes ws://...
-    if (!/^wss?:\/\//i.test(url) && /^[A-Za-z0-9.-]+(?::\d+)?(?:\/|$)/.test(url)) {
+    if (!/^wss?:\/\//i.test(url) && /^[A-Za-z0-9.-]+(?::\d+)?(?:[/?#]|$)/.test(url)) {
         url = 'ws://' + url;
     }
 
@@ -58,7 +61,7 @@ function preWarmServer() {
         const url = getHealthUrl(normalizeServerUrl(data.serverUrl) || DEFAULT_SERVER_URL);
         console.log('[OpenSync] Pre-warming server:', url);
         fetch(url, { signal: AbortSignal.timeout(10000) }).catch(() => {});
-    });
+    }).catch(() => {});
 }
 
 async function ensureKeepaliveAlarm() {
@@ -66,6 +69,15 @@ async function ensureKeepaliveAlarm() {
     if (!existing) {
         browser.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 10 });
     }
+}
+
+// Serialize read-modify-write operations on the shared tab identity map so
+// concurrent tabs cannot overwrite each other's entries.
+let tabIdentityQueue = Promise.resolve();
+function enqueueTabIdentityTask(task) {
+    const run = tabIdentityQueue.then(task, task);
+    tabIdentityQueue = run.then(() => {}, () => {});
+    return run;
 }
 
 async function getTabIdentityMap() {
@@ -77,29 +89,33 @@ async function getTabIdentityMap() {
 async function getOrCreateTabIdentity(tabId) {
     if (tabId == null) return { tabId: null, clientId: generateClientId() };
 
-    const map = await getTabIdentityMap();
-    const key = String(tabId);
+    return enqueueTabIdentityTask(async () => {
+        const map = await getTabIdentityMap();
+        const key = String(tabId);
 
-    if (!map[key] || !map[key].clientId) {
-        map[key] = {
-            clientId: generateClientId(),
-            createdAt: Date.now()
+        if (!map[key] || !map[key].clientId) {
+            map[key] = {
+                clientId: generateClientId(),
+                createdAt: Date.now()
+            };
+            await browser.storage.local.set({ [TAB_IDENTITIES_KEY]: map });
+        }
+
+        return {
+            tabId,
+            clientId: map[key].clientId
         };
-        await browser.storage.local.set({ [TAB_IDENTITIES_KEY]: map });
-    }
-
-    return {
-        tabId,
-        clientId: map[key].clientId
-    };
+    });
 }
 
 async function removeTabIdentity(tabId) {
     if (tabId == null) return;
 
-    const map = await getTabIdentityMap();
-    delete map[String(tabId)];
-    await browser.storage.local.set({ [TAB_IDENTITIES_KEY]: map });
+    return enqueueTabIdentityTask(async () => {
+        const map = await getTabIdentityMap();
+        delete map[String(tabId)];
+        await browser.storage.local.set({ [TAB_IDENTITIES_KEY]: map });
+    });
 }
 
 async function removeRedirectKeysForTab(tabId) {
@@ -164,16 +180,16 @@ browser.runtime.onInstalled.addListener((details) => {
 
     browser.storage.local.get(['serverUrl', 'opensync_room']).then(existing => {
         if (!existing.serverUrl) {
-            browser.storage.local.set({ serverUrl: DEFAULT_SERVER_URL });
+            browser.storage.local.set({ serverUrl: DEFAULT_SERVER_URL }).catch(() => {});
         }
 
         // Sessions from the old sessionStorage-based tab model cannot be
         // claimed safely by the new tab-identity model.
         if (details.reason === 'update' && existing.opensync_room && !existing.opensync_room.tabId) {
-            browser.storage.local.remove(SESSION_KEYS);
+            browser.storage.local.remove(SESSION_KEYS).catch(() => {});
             removeAllRedirectKeys().catch(() => {});
         }
-    });
+    }).catch(() => {});
 
     ensureKeepaliveAlarm().catch(() => {});
     preWarmServer();
@@ -191,7 +207,7 @@ browser.alarms.onAlarm.addListener((alarm) => {
             const url = getHealthUrl(normalizeServerUrl(data.serverUrl) || DEFAULT_SERVER_URL);
             fetch(url, { signal: AbortSignal.timeout(10000) }).catch(() => {});
         }
-    });
+    }).catch(() => {});
 });
 
 browser.tabs.onRemoved.addListener((tabId) => {
@@ -211,6 +227,8 @@ browser.tabs.onRemoved.addListener((tabId) => {
 
 // Handle messages from popup and content scripts
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message.type !== 'string') return false;
+
     switch (message.type) {
         case 'GET_TAB_ID': {
             const tabId = sender.tab && sender.tab.id != null ? sender.tab.id : null;
@@ -228,19 +246,25 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     username: data.username,
                     currentRoom: data.currentRoom || null
                 });
+            }).catch(() => {
+                sendResponse({
+                    serverUrl: DEFAULT_SERVER_URL,
+                    username: null,
+                    currentRoom: null
+                });
             });
             return true;
 
         case 'SET_ROOM':
             // Update current room in storage
             if (message.room && typeof message.room === 'object') {
-                browser.storage.local.set({ currentRoom: message.room });
+                browser.storage.local.set({ currentRoom: message.room }).catch(() => {});
             }
             sendResponse({ success: true });
             return true;
 
         case 'LEAVE_ROOM':
-            browser.storage.local.remove(SESSION_KEYS);
+            browser.storage.local.remove(SESSION_KEYS).catch(() => {});
             removeAllRedirectKeys().catch(() => {});
             sendResponse({ success: true });
             return true;
@@ -276,6 +300,8 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     tabId: tab ? tab.id : null,
                     url: tab ? tab.url : null
                 });
+            }).catch(() => {
+                sendResponse({ tabId: null, url: null });
             });
             return true;
 
@@ -286,8 +312,9 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 return true;
             }
 
-            browser.storage.local.set({ serverUrl: normalized });
-            sendResponse({ success: true, serverUrl: normalized });
+            browser.storage.local.set({ serverUrl: normalized })
+                .then(() => sendResponse({ success: true, serverUrl: normalized }))
+                .catch(() => sendResponse({ success: false, error: 'Failed to save server URL' }));
             return true;
         }
 

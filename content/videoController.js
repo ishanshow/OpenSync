@@ -13,7 +13,7 @@ const OpenSyncVideoController = (function () {
     let expectedRemoteState = null; // 'playing', 'paused', or null (any)
     let remoteActionTimer = null;
     let eventCallbacks = {};
-    let lastSeekTime = 0;
+    let lastSeekTime = null;
     let seekDebounceTimer = null;
     let retryCount = 0;
     let videoObserver = null;
@@ -38,9 +38,13 @@ const OpenSyncVideoController = (function () {
             videos = Array.from(root.querySelectorAll('video'));
         }
 
-        // Recursively check shadow roots
-        const allElements = root.querySelectorAll ? root.querySelectorAll('*') : [];
-        for (const el of allElements) {
+        if (!root.querySelectorAll) return videos;
+
+        // Recursively check shadow roots using a TreeWalker so large pages do
+        // not allocate a full NodeList of every descendant element.
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+        let el;
+        while ((el = walker.nextNode())) {
             if (el.shadowRoot) {
                 videos = videos.concat(findAllVideos(el.shadowRoot));
             }
@@ -342,6 +346,11 @@ const OpenSyncVideoController = (function () {
         if (videoElement) {
             removeEventListeners();
         }
+        if (seekDebounceTimer) {
+            clearTimeout(seekDebounceTimer);
+            seekDebounceTimer = null;
+        }
+        clearRemoteAction();
         stopVideoRetry();
         if (platform) {
             currentPlatform = platform;
@@ -398,12 +407,22 @@ const OpenSyncVideoController = (function () {
         videoElement.removeEventListener('loadedmetadata', handleLoadedMetadata);
     }
 
+    function clearRemoteAction() {
+        isRemoteAction = false;
+        expectedRemoteState = null;
+        if (remoteActionTimer) {
+            clearTimeout(remoteActionTimer);
+            remoteActionTimer = null;
+        }
+    }
+
     // Event handlers
     function handlePlay() {
         if (isRemoteAction) {
             // If we explicitly expected a PAUSE but got a PLAY, treat it as user action override
             if (expectedRemoteState === 'paused') {
                 console.log('[OpenSync] Allowing PLAY (override: expected paused)');
+                clearRemoteAction();
             } else {
                 console.log('[OpenSync] Ignoring PLAY (remote action)');
                 return;
@@ -428,6 +447,7 @@ const OpenSyncVideoController = (function () {
             // If we explicitly expected a PLAY but got a PAUSE, treat it as user action override
             if (expectedRemoteState === 'playing') {
                 console.log('[OpenSync] Allowing PAUSE (override: expected playing)');
+                clearRemoteAction();
             } else {
                 console.log('[OpenSync] Ignoring PAUSE (remote action)');
                 return;
@@ -461,7 +481,7 @@ const OpenSyncVideoController = (function () {
         clearTimeout(seekDebounceTimer);
 
         seekDebounceTimer = setTimeout(() => {
-            if (Math.abs(cursorTime - lastSeekTime) > 0.5) {
+            if (lastSeekTime === null || Math.abs(cursorTime - lastSeekTime) > 0.5) {
                 lastSeekTime = cursorTime;
                 console.log(`[OpenSync] Local SEEK to ${cursorTime.toFixed(2)}s in ${frameInfo} (isPlaying: ${wasPlaying})`);
                 
@@ -492,6 +512,10 @@ const OpenSyncVideoController = (function () {
             console.log('[OpenSync] Buffering during remote action - pausing lock timer');
             if (remoteActionTimer) clearTimeout(remoteActionTimer);
             remoteActionTimer = null;
+            // Do not broadcast a local BUFFER event for a buffer caused by a
+            // remote command. The matching 'playing' event is suppressed while
+            // the remote action is active, so other viewers would stay paused.
+            return;
         }
 
         if (eventCallbacks.onBuffer) {
@@ -500,16 +524,18 @@ const OpenSyncVideoController = (function () {
     }
 
     function handlePlaying() {
+        const wasBuffering = isBuffering;
         if (isBuffering) {
             isBuffering = false;
+        }
 
-            // If we were buffering during a remote action, resume the timer now
-            if (isRemoteAction) {
+        if (isRemoteAction) {
+            if (wasBuffering) {
                 console.log('[OpenSync] Buffering finished - resuming lock timer');
                 // Restart timer to ensure we cover the transition
                 setRemoteAction(expectedRemoteState);
-                return; // Do NOT emit onPlaying
             }
+            return; // Do NOT emit onPlaying for remote-triggered playback
         }
 
         if (eventCallbacks.onPlaying) {
@@ -559,6 +585,7 @@ const OpenSyncVideoController = (function () {
             console.warn('[OpenSync] Video element is detached, trying to find new one');
             const freshVideo = findVideoElement();
             if (freshVideo) {
+                removeEventListeners();
                 videoElement = freshVideo;
                 attachEventListeners();
             } else {
@@ -797,6 +824,11 @@ const OpenSyncVideoController = (function () {
     function destroy() {
         removeEventListeners();
         stopVideoRetry();
+        if (seekDebounceTimer) {
+            clearTimeout(seekDebounceTimer);
+            seekDebounceTimer = null;
+        }
+        clearRemoteAction();
         if (videoObserver) {
             videoObserver.disconnect();
             videoObserver = null;

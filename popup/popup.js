@@ -56,6 +56,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const DEFAULT_SERVER_URL = (typeof OpenSyncProtocol !== 'undefined' && OpenSyncProtocol.DEFAULT_SERVER_URL) ||
         'wss://opensync.onrender.com';
+    let currentServerUrl = DEFAULT_SERVER_URL;
 
     const PLATFORM_LABELS = {
         youtube: 'YouTube',
@@ -76,6 +77,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     // --- Helper functions ---
 
     function normalizeServerUrl(value) {
+        if (typeof OpenSyncProtocol !== 'undefined' && typeof OpenSyncProtocol.normalizeServerUrl === 'function') {
+            return OpenSyncProtocol.normalizeServerUrl(value);
+        }
         if (typeof value !== 'string') return null;
 
         let url = value.trim();
@@ -83,7 +87,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         url = url.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
 
-        if (!/^wss?:\/\//i.test(url) && /^[A-Za-z0-9.-]+(?::\d+)?(?:\/|$)/.test(url)) {
+        if (!/^wss?:\/\//i.test(url) && /^[A-Za-z0-9.-]+(?::\d+)?(?:[/?#]|$)/.test(url)) {
             url = 'ws://' + url;
         }
 
@@ -206,7 +210,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             name = generateFriendlyName();
             usernameInput.value = name;
         }
-        browser.storage.local.set({ username: name });
+        browser.storage.local.set({ username: name }).catch(() => {});
         return name;
     }
 
@@ -312,11 +316,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     welcomeSaveBtn.addEventListener('click', () => {
         const name = welcomeNameInput.value.trim() || welcomeNameInput.placeholder;
-        completeOnboarding(name);
+        completeOnboarding(name).catch(() => {});
     });
 
     welcomeSkipBtn.addEventListener('click', () => {
-        completeOnboarding(welcomeNameInput.placeholder);
+        completeOnboarding(welcomeNameInput.placeholder).catch(() => {});
     });
 
     welcomeNameInput.addEventListener('keypress', (e) => {
@@ -325,28 +329,30 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     platformBtns.forEach(btn => {
         btn.addEventListener('click', () => {
+            const nextPlatform = btn.dataset.platform;
+
+            if (nextPlatform !== 'global' && nextPlatform !== currentTabPlatform &&
+                PLATFORM_URLS[nextPlatform] && activeTabId) {
+                const label = PLATFORM_LABELS[nextPlatform] || nextPlatform;
+                const shouldOpen = window.confirm(
+                    `Open ${label} in this tab? Your current page will be replaced.`
+                );
+
+                // Keep the previous selection if the user cancels.
+                if (!shouldOpen) return;
+
+                browser.tabs.update(activeTabId, { url: PLATFORM_URLS[nextPlatform] }).catch(() => {});
+                currentTabPlatform = nextPlatform;
+                hasContentScript = true;
+            }
+
             platformBtns.forEach(b => b.classList.remove('selected'));
             btn.classList.add('selected');
-            selectedPlatform = btn.dataset.platform;
+            selectedPlatform = nextPlatform;
             createRoomBtn.disabled = false;
 
-            if (selectedPlatform === 'global') {
-                if (globalModeHint) globalModeHint.style.display = 'block';
-            } else {
-                if (globalModeHint) globalModeHint.style.display = 'none';
-
-                if (selectedPlatform !== currentTabPlatform && PLATFORM_URLS[selectedPlatform] && activeTabId) {
-                    const label = PLATFORM_LABELS[selectedPlatform] || selectedPlatform;
-                    const shouldOpen = window.confirm(
-                        `Open ${label} in this tab? Your current page will be replaced.`
-                    );
-
-                    if (shouldOpen) {
-                        browser.tabs.update(activeTabId, { url: PLATFORM_URLS[selectedPlatform] });
-                        currentTabPlatform = selectedPlatform;
-                        hasContentScript = true;
-                    }
-                }
+            if (globalModeHint) {
+                globalModeHint.style.display = nextPlatform === 'global' ? 'block' : 'none';
             }
         });
     });
@@ -468,8 +474,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     copyCodeBtn.addEventListener('click', () => {
         if (currentRoom && currentRoom.code) {
-            navigator.clipboard.writeText(currentRoom.code);
-            showTooltip('Copied!');
+            navigator.clipboard.writeText(currentRoom.code)
+                .then(() => showTooltip('Copied!'))
+                .catch(() => showError('Could not copy room code'));
         }
     });
 
@@ -488,7 +495,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const name = activeUsernameInput.value.trim();
         if (name) {
             document.getElementById('usernameInput').value = name;
-            browser.storage.local.set({ username: name });
+            browser.storage.local.set({ username: name }).catch(() => {});
         }
     });
 
@@ -496,11 +503,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const normalized = normalizeServerUrl(serverUrlInput.value);
         if (!normalized) {
             showError('Server URL must start with ws:// or wss://');
-            serverUrlInput.value = DEFAULT_SERVER_URL;
+            serverUrlInput.value = currentServerUrl;
             return;
         }
 
         serverUrlInput.value = normalized;
+        currentServerUrl = normalized;
 
         try {
             const result = await browser.runtime.sendMessage({
@@ -509,6 +517,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
             if (result && result.success && result.serverUrl) {
                 serverUrlInput.value = result.serverUrl;
+                currentServerUrl = result.serverUrl;
             }
         } catch (error) {
             // The popup may be closing.
@@ -555,7 +564,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
             const storedData = await browser.storage.local.get(['username', 'serverUrl', 'onboardingComplete']);
 
-            serverUrlInput.value = normalizeServerUrl(state.serverUrl || storedData.serverUrl) || DEFAULT_SERVER_URL;
+            currentServerUrl = normalizeServerUrl(state.serverUrl || storedData.serverUrl) || DEFAULT_SERVER_URL;
+            serverUrlInput.value = currentServerUrl;
             onboardingComplete = !!storedData.onboardingComplete;
 
             const usernameInput = document.getElementById('usernameInput');
@@ -649,10 +659,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function checkLiveRoom(room) {
         if (!room || room.tabId == null) return false;
 
+        let statusTimeoutId = null;
         try {
             const status = await Promise.race([
                 browser.tabs.sendMessage(room.tabId, { type: 'GET_SESSION_STATUS' }),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Status timeout')), 1500))
+                new Promise((_, reject) => {
+                    statusTimeoutId = setTimeout(() => reject(new Error('Status timeout')), 1500);
+                })
             ]);
             if (!status || !status.connected || status.roomCode !== room.code) return false;
 
@@ -668,6 +681,8 @@ document.addEventListener('DOMContentLoaded', async () => {
             // visible but clearly marked offline; never silently claim sync is
             // active when the content script cannot confirm it.
             return false;
+        } finally {
+            if (statusTimeoutId) clearTimeout(statusTimeoutId);
         }
     }
 });

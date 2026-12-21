@@ -26,14 +26,17 @@ const OpenSyncWebSocketClient = (function () {
     const WAKE_FETCH_TIMEOUT = 8000;
 
     function normalizeServerUrl(url) {
+        if (typeof OpenSyncProtocol !== 'undefined' && typeof OpenSyncProtocol.normalizeServerUrl === 'function') {
+            return OpenSyncProtocol.normalizeServerUrl(url);
+        }
         if (typeof url !== 'string') return null;
 
         let value = url.trim();
         if (!value) return null;
 
         value = value.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
-        if (!/^wss?:\/\//i.test(value)) {
-            return null;
+        if (!/^wss?:\/\//i.test(value) && /^[A-Za-z0-9.-]+(?::\d+)?(?:[/?#]|$)/.test(value)) {
+            value = 'ws://' + value;
         }
 
         try {
@@ -43,6 +46,13 @@ const OpenSyncWebSocketClient = (function () {
         } catch (error) {
             return null;
         }
+    }
+
+    function rejectPendingConnect(error) {
+        if (!pendingConnectReject) return;
+        const rejectPrevious = pendingConnectReject;
+        pendingConnectReject = null;
+        rejectPrevious(error);
     }
 
     function getHttpUrl() {
@@ -67,17 +77,34 @@ const OpenSyncWebSocketClient = (function () {
         }
     }
 
-    function wakeServer(onStatus) {
+    function wakeServer(onStatus, cancelToken = null) {
         const healthUrl = getHttpUrl() + '/health';
         let attempt = 0;
 
         return new Promise((resolve, reject) => {
+            function isCancelled() {
+                return !!(cancelToken && cancelToken.cancelled);
+            }
+
+            function finishCancelled() {
+                reject(new Error('Server wake cancelled'));
+            }
+
             function poll() {
+                if (isCancelled()) {
+                    finishCancelled();
+                    return;
+                }
+
                 attempt++;
                 if (onStatus) onStatus('waking', attempt);
 
                 fetch(healthUrl, { signal: AbortSignal.timeout(WAKE_FETCH_TIMEOUT) })
                     .then(res => {
+                        if (isCancelled()) {
+                            finishCancelled();
+                            return;
+                        }
                         if (res.ok) {
                             if (onStatus) onStatus('ready', attempt);
                             resolve(true);
@@ -86,6 +113,10 @@ const OpenSyncWebSocketClient = (function () {
                         }
                     })
                     .catch(err => {
+                        if (isCancelled()) {
+                            finishCancelled();
+                            return;
+                        }
                         if (attempt >= WAKE_MAX_ATTEMPTS) {
                             if (onStatus) onStatus('failed', attempt);
                             reject(new Error('Server did not wake after ' + WAKE_MAX_ATTEMPTS + ' attempts'));
@@ -128,17 +159,20 @@ const OpenSyncWebSocketClient = (function () {
             return Promise.resolve(true);
         }
 
-        if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
-            if (pendingConnectReject) {
-                const rejectPrevious = pendingConnectReject;
-                pendingConnectReject = null;
-                rejectPrevious(new Error('Connection superseded'));
-            }
+        if (ws) {
+            rejectPendingConnect(new Error('Connection superseded'));
+            const previousSocket = ws;
+            ws = null;
+            isConnected = false;
+            stopKeepalive();
 
-            try {
-                ws.close(4000, 'Reconnecting');
-            } catch (error) {
-                // Ignore
+            if (previousSocket.readyState === WebSocket.CONNECTING ||
+                previousSocket.readyState === WebSocket.OPEN) {
+                try {
+                    previousSocket.close(4000, 'Reconnecting');
+                } catch (error) {
+                    // Ignore
+                }
             }
         }
 
@@ -202,6 +236,10 @@ const OpenSyncWebSocketClient = (function () {
                     isConnected = false;
                     stopKeepalive();
 
+                    if (!settled) {
+                        finishReject(new Error('Connection closed before opening'));
+                    }
+
                     // 4001 = this connection was replaced by a newer session
                     // with the same client identity. 4008 = the server rate
                     // limited this client. Reconnecting would fight the server.
@@ -231,13 +269,13 @@ const OpenSyncWebSocketClient = (function () {
                     if (socket === ws && !isReconnecting && eventCallbacks.onError) {
                         eventCallbacks.onError(error);
                     }
-                    if (socket === ws && !isConnected) {
+                    if (socket === ws && !isConnected && !settled) {
                         finishReject(error);
                     }
                 };
 
                 timeoutId = setTimeout(() => {
-                    if (socket === ws && !isConnected) {
+                    if (socket === ws && !settled) {
                         try { socket.close(); } catch (error) {}
                         finishReject(new Error('Connection timeout'));
                     }
@@ -473,6 +511,8 @@ const OpenSyncWebSocketClient = (function () {
         // retain host status.
         intentionalDisconnect = true;
         isReconnecting = false;
+        reconnectAttempts = 0;
+        rejectPendingConnect(new Error('Navigation in progress'));
 
         stopKeepalive();
 
@@ -499,6 +539,8 @@ const OpenSyncWebSocketClient = (function () {
     function disconnect() {
         intentionalDisconnect = true;
         isReconnecting = false;
+        reconnectAttempts = 0;
+        rejectPendingConnect(new Error('Disconnected'));
 
         stopKeepalive();
 

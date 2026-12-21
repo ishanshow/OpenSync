@@ -416,6 +416,8 @@ const OpenSyncOverlay = (function () {
         hidePlayPrompt();
         pendingSystemMessages = [];
         pendingStatus = null;
+        onChatSend = null;
+        onForceSync = null;
         if (overlayContainer) {
             overlayContainer.remove();
             overlayContainer = null;

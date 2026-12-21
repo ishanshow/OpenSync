@@ -153,7 +153,7 @@ const OpenSyncPlatformControllers = (function () {
                             }).observe(document.body || document.documentElement, { childList: true, subtree: true });
                             
                             window.addEventListener('message', function(event) {
-                                if (event.source !== window || event.data.source !== 'OPENSYNC_CONTENT') return;
+                                if (event.source !== window || !event.data || event.data.source !== 'OPENSYNC_CONTENT') return;
                                 
                                 const { type, payload } = event.data;
                                 const player = getNetflixPlayer();
@@ -363,7 +363,7 @@ const OpenSyncPlatformControllers = (function () {
                         });
                         
                         window.addEventListener('message', function(event) {
-                            if (event.source !== window || event.data.source !== 'OPENSYNC_CONTENT') return;
+                            if (event.source !== window || !event.data || event.data.source !== 'OPENSYNC_CONTENT') return;
                             
                             const { type, payload } = event.data;
                             const video = getMainVideoElement();
@@ -579,7 +579,7 @@ const OpenSyncPlatformControllers = (function () {
                         });
                         
                         window.addEventListener('message', function(event) {
-                            if (event.source !== window || event.data.source !== 'OPENSYNC_CONTENT') return;
+                            if (event.source !== window || !event.data || event.data.source !== 'OPENSYNC_CONTENT') return;
                             
                             const { type, payload } = event.data;
                             const video = getMainVideoElement();
@@ -853,7 +853,7 @@ const OpenSyncPlatformControllers = (function () {
                         }).observe(document.body || document.documentElement, { childList: true, subtree: true });
                         
                         window.addEventListener('message', function(event) {
-                            if (event.source !== window || event.data.source !== 'OPENSYNC_CONTENT') return;
+                            if (event.source !== window || !event.data || event.data.source !== 'OPENSYNC_CONTENT') return;
                             
                             const { type, payload } = event.data;
                             const video = getMainVideoElement();
