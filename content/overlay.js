@@ -100,8 +100,10 @@ const OpenSyncOverlay = (function () {
         actionsDiv.className = 'opensync-actions';
         
         const syncBtn = document.createElement('button');
+        syncBtn.type = 'button';
         syncBtn.className = 'opensync-force-sync-btn';
         syncBtn.title = 'Sync all users';
+        syncBtn.setAttribute('aria-label', 'Sync all users');
         const syncSvg = createSvgElement(icons.sync);
         syncBtn.appendChild(syncSvg);
         const syncText = document.createElement('span');
@@ -110,8 +112,10 @@ const OpenSyncOverlay = (function () {
         actionsDiv.appendChild(syncBtn);
         
         const chatToggle = document.createElement('button');
+        chatToggle.type = 'button';
         chatToggle.className = 'opensync-chat-toggle';
         chatToggle.title = 'Toggle chat';
+        chatToggle.setAttribute('aria-label', 'Toggle chat');
         const chatSvg = createSvgElement(icons.chat);
         chatToggle.appendChild(chatSvg);
         actionsDiv.appendChild(chatToggle);
@@ -130,8 +134,10 @@ const OpenSyncOverlay = (function () {
         chatHeader.appendChild(chatTitle);
         
         const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
         closeBtn.className = 'opensync-close-chat';
         closeBtn.title = 'Close chat';
+        closeBtn.setAttribute('aria-label', 'Close chat');
         const closeSvg = createSvgElement(icons.close);
         closeBtn.appendChild(closeSvg);
         chatHeader.appendChild(closeBtn);
@@ -147,11 +153,14 @@ const OpenSyncOverlay = (function () {
         chatInput.type = 'text';
         chatInput.className = 'opensync-chat-input';
         chatInput.placeholder = 'Type a message...';
+        chatInput.setAttribute('aria-label', 'Chat message');
         inputContainer.appendChild(chatInput);
         
         const sendBtn = document.createElement('button');
+        sendBtn.type = 'button';
         sendBtn.className = 'opensync-chat-send';
         sendBtn.title = 'Send message';
+        sendBtn.setAttribute('aria-label', 'Send message');
         const sendSvg = createSvgElement(icons.send);
         sendBtn.appendChild(sendSvg);
         inputContainer.appendChild(sendBtn);
@@ -327,11 +336,10 @@ const OpenSyncOverlay = (function () {
             const link = document.createElement('a');
             link.href = linkMatch[1];
             link.textContent = linkMatch[2];
+            link.className = 'opensync-link';
             // Follow in the current tab so the existing room session (which is
             // scoped to this tab) survives the navigation and can rejoin.
             link.target = '_self';
-            link.style.color = '#4CAF50';
-            link.style.textDecoration = 'underline';
             textSpan.appendChild(link);
             
             if (afterText) {

@@ -26,6 +26,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const activeUsernameInput = document.getElementById('activeUsernameInput');
     const globalModeHint = document.getElementById('globalModeHint');
     const syncStatus = document.getElementById('syncStatus');
+    const syncIndicator = document.querySelector('.sync-indicator');
 
     const ADJECTIVES = [
         'Swift', 'Brave', 'Lucky', 'Cosmic', 'Bright', 'Cool', 'Calm',
@@ -229,6 +230,9 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (syncStatus) {
                 syncStatus.textContent = currentRoomConnected ? 'In room' : 'Offline';
             }
+            if (syncIndicator) {
+                syncIndicator.classList.toggle('offline', !currentRoomConnected);
+            }
         } else if (hasContentScript) {
             statusBar.className = 'status-bar status-ready';
             statusText.textContent = 'Ready to sync';
@@ -430,7 +434,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         joinRoomBtn.disabled = true;
-        joinRoomBtn.textContent = 'Joining...';
+        const joinLabel = joinRoomBtn.querySelector('span');
+        if (joinLabel) joinLabel.textContent = 'Joining...';
 
         try {
             console.log('[OpenSync Popup] Joining room:', code, 'user:', username);
@@ -469,7 +474,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
 
         joinRoomBtn.disabled = false;
-        joinRoomBtn.textContent = 'Join';
+        if (joinLabel) joinLabel.textContent = 'Join';
     });
 
     copyCodeBtn.addEventListener('click', () => {
