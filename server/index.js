@@ -7,7 +7,12 @@ const http = require('http');
 const crypto = require('crypto');
 const WebSocket = require('ws');
 
-const PORT = Number(process.env.PORT) || 3000;
+function positiveNumberEnv(name, fallback) {
+    const raw = Number(process.env[name]);
+    return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+
+const PORT = positiveNumberEnv('PORT', 3000);
 const DEBUG = process.env.OPEN_SYNC_DEBUG === '1';
 
 // Limits and timeouts
@@ -20,10 +25,10 @@ const MAX_USERNAME_LENGTH = 24;
 const MAX_URL_LENGTH = 2048;
 const MAX_CHAT_LENGTH = 500;
 const MAX_PAYLOAD_BYTES = 32 * 1024;
-const RECONNECT_GRACE_MS = Number(process.env.OPEN_SYNC_RECONNECT_GRACE_MS) || 30 * 1000;
-const EMPTY_ROOM_TTL_MS = Number(process.env.OPEN_SYNC_EMPTY_ROOM_TTL_MS) || 2 * 60 * 1000;
-const ROOM_TTL_MS = Number(process.env.OPEN_SYNC_ROOM_TTL_MS) || 4 * 60 * 60 * 1000;
-const READY_TIMEOUT_MS = Number(process.env.OPEN_SYNC_READY_TIMEOUT_MS) || 15 * 1000;
+const RECONNECT_GRACE_MS = positiveNumberEnv('OPEN_SYNC_RECONNECT_GRACE_MS', 30 * 1000);
+const EMPTY_ROOM_TTL_MS = positiveNumberEnv('OPEN_SYNC_EMPTY_ROOM_TTL_MS', 2 * 60 * 1000);
+const ROOM_TTL_MS = positiveNumberEnv('OPEN_SYNC_ROOM_TTL_MS', 4 * 60 * 60 * 1000);
+const READY_TIMEOUT_MS = positiveNumberEnv('OPEN_SYNC_READY_TIMEOUT_MS', 15 * 1000);
 const NAVIGATING_WINDOW_MS = 3 * 1000;
 const HEARTBEAT_INTERVAL_MS = 60 * 1000;
 const RATE_WINDOW_MS = 10 * 1000;
@@ -63,8 +68,13 @@ const httpServer = http.createServer((req, res) => {
         return;
     }
 
-    if ((req.url === '/health' || req.url === '/health?') && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS });
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/health' && req.method === 'GET') {
+        res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+            ...CORS_HEADERS
+        });
         res.end(JSON.stringify({
             status: 'ok',
             rooms: rooms.size,
@@ -731,16 +741,27 @@ function handleJoinRoom(ws, clientData, payload) {
         return;
     }
 
-    if (room.clients.size >= MAX_CLIENTS_PER_ROOM && clientData.roomCode !== roomCode) {
+    const identity = clientId ? `client:${clientId}` : `legacy:${username}`;
+    const alreadyInRoom = clientData.roomCode === roomCode;
+    const hasPendingReconnect = room.pendingDisconnects.has(identity);
+    const hasLiveSession = [...room.clients.values()].some(
+        (client) => identityFor(client) === identity
+    );
+    // Reconnect/replacement sessions must be allowed even when the room is at
+    // capacity, otherwise a full room can lock its own members out.
+    if (!alreadyInRoom && !hasPendingReconnect && !hasLiveSession &&
+        participantCount(room) >= MAX_CLIENTS_PER_ROOM) {
         sendToClient(ws, 'ROOM_ERROR', { message: 'Room is full' });
         return;
     }
 
     // Joining the room we are already in: make the request idempotent.
-    if (clientData.roomCode === roomCode) {
+    if (alreadyInRoom) {
         if (!clientData.participantId) {
             clientData.participantId = crypto.randomUUID();
         }
+        clientData.joinAttempts = 0;
+        room.updatedAt = Date.now();
 
         sendToClient(ws, 'ROOM_JOINED', {
             roomCode,
@@ -766,7 +787,6 @@ function handleJoinRoom(ws, clientData, payload) {
 
     cancelRoomDeletion(room);
 
-    const identity = clientId ? `client:${clientId}` : `legacy:${username}`;
     let isReconnection = false;
     let wasHost = false;
 
@@ -900,12 +920,13 @@ function handleVideoControl(clientData, type, payload) {
     }
 
     let isPlaying;
+    const isBuffering = payload.isBuffering === true;
     if (type === 'SEEK') {
         isPlaying = typeof payload.isPlaying === 'boolean'
             ? payload.isPlaying
             : !!room.videoState?.isPlaying;
     } else if (type === 'BUFFER') {
-        isPlaying = payload.isBuffering !== true;
+        isPlaying = !isBuffering;
     } else {
         isPlaying = type === 'PLAY';
     }
@@ -926,7 +947,7 @@ function handleVideoControl(clientData, type, payload) {
         sendToClient(client.ws, type, {
             currentTime,
             isPlaying,
-            isBuffering: payload.isBuffering,
+            isBuffering,
             username: clientData.username
         });
     });
@@ -1037,6 +1058,7 @@ function handleUrlChange(clientData, payload) {
     if (room.currentUrl === url) {
         clientData.currentUrl = url;
         clientData.isReady = true;
+        room.updatedAt = Date.now();
         sendToClient(clientData.ws, 'URL_CHANGE_ACCEPTED', {
             waitingForOthers: !!room.pendingSync,
             syncTime: room.pendingSync ? room.pendingSync.currentTime : (room.videoState?.currentTime || 0)
