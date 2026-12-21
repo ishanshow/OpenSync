@@ -101,11 +101,59 @@ button:focus-visible {
   color: var(--text-primary);
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .version-badge {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
+}
+
+.collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.collapse-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.collapse-btn svg {
+  transition: transform 160ms ease;
+}
+
+.collapse-btn[aria-expanded="false"] svg {
+  transform: rotate(180deg);
+}
+
+body.collapsed {
+  min-height: 0;
+}
+
+body.collapsed .popup-container {
+  min-height: 0;
+}
+
+body.collapsed .content,
+body.collapsed .footer {
+  display: none;
 }
 
 /* ==================== STATUS BAR ==================== */

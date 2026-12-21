@@ -27,6 +27,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const globalModeHint = document.getElementById('globalModeHint');
     const syncStatus = document.getElementById('syncStatus');
     const syncIndicator = document.querySelector('.sync-indicator');
+    const collapsePopupBtn = document.getElementById('collapsePopupBtn');
 
     const ADJECTIVES = [
         'Swift', 'Brave', 'Lucky', 'Cosmic', 'Bright', 'Cool', 'Calm',
@@ -58,6 +59,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const DEFAULT_SERVER_URL = (typeof OpenSyncProtocol !== 'undefined' && OpenSyncProtocol.DEFAULT_SERVER_URL) ||
         'wss://opensync.onrender.com';
     let currentServerUrl = DEFAULT_SERVER_URL;
+    let isPopupCollapsed = false;
 
     const PLATFORM_LABELS = {
         youtube: 'YouTube',
@@ -126,6 +128,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         if (hostMatchesDomain(hostname, 'hotstar.com')) return 'hotstar';
         return 'global';
+    }
+
+    function applyCollapsedState(collapsed, persist = false) {
+        isPopupCollapsed = collapsed;
+        document.body.classList.toggle('collapsed', collapsed);
+        if (collapsePopupBtn) {
+            const label = collapsed ? 'Expand popup' : 'Collapse popup';
+            collapsePopupBtn.setAttribute('aria-expanded', String(!collapsed));
+            collapsePopupBtn.setAttribute('aria-label', label);
+            collapsePopupBtn.title = label;
+        }
+        if (persist) {
+            browser.storage.local.set({ popupCollapsed: collapsed }).catch(() => {});
+        }
     }
 
     function setServerStatus(status) {
@@ -304,6 +320,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     // --- Register ALL event listeners synchronously (before any async work) ---
+
+    collapsePopupBtn.addEventListener('click', () => {
+        applyCollapsedState(!isPopupCollapsed, true);
+    });
 
     serverStatusBtn.addEventListener('click', () => {
         if (serverStatusBtn.classList.contains('status-offline')) {
@@ -567,11 +587,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     async function init() {
         try {
             const state = await browser.runtime.sendMessage({ type: 'GET_STATE' });
-            const storedData = await browser.storage.local.get(['username', 'serverUrl', 'onboardingComplete']);
+            const storedData = await browser.storage.local.get(['username', 'serverUrl', 'onboardingComplete', 'popupCollapsed']);
 
             currentServerUrl = normalizeServerUrl(state.serverUrl || storedData.serverUrl) || DEFAULT_SERVER_URL;
             serverUrlInput.value = currentServerUrl;
             onboardingComplete = !!storedData.onboardingComplete;
+            applyCollapsedState(!!storedData.popupCollapsed);
 
             const usernameInput = document.getElementById('usernameInput');
             if (storedData.username) {
