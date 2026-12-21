@@ -854,6 +854,126 @@
         serverUrl = url || serverUrl;
         OpenSyncWebSocketClient.setClientId(clientId);
         const attemptId = ++connectAttemptId;
+        let initialAttempt = true;
+
+        const callbacks = {
+            onConnect: () => {
+                console.log('[OpenSync] Connected to server!');
+                isConnected = true;
+            },
+            onDisconnect: () => {
+                if (initialAttempt) return;
+                console.log('[OpenSync] Disconnected from server');
+                isConnected = false;
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Disconnected');
+                }
+            },
+            onReconnecting: (attempt) => {
+                console.log('[OpenSync] Reconnecting... attempt', attempt);
+                isConnected = false;
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Reconnecting (' + attempt + ')...');
+                }
+            },
+            onReconnected: () => {
+                console.log('[OpenSync] Reconnected to server!');
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Syncing');
+                    OpenSyncOverlay.addSystemMessage('Reconnected!');
+                }
+            },
+            onReconnectFailed: () => {
+                console.log('[OpenSync] All reconnection attempts failed');
+                isConnected = false;
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Disconnected');
+                    if (!isInRedirectMode) {
+                        try {
+                            browser.runtime.sendMessage({ type: 'ROOM_DISCONNECTED' }).catch(() => { });
+                        } catch (e) { }
+                    }
+                }
+            },
+            onError: (error) => {
+                if (initialAttempt) return;
+                console.error('[OpenSync] Connection error:', error);
+            },
+            onRoomCreated: handleRoomCreated,
+            onRoomJoined: handleRoomJoined,
+            onRoomError: handleRoomError,
+            onVideoControl: handleRemoteVideoControl,
+            onSync: handleRemoteSync,
+            onChat: handleChatMessage,
+            onUserJoined: handleUserJoined,
+            onUserLeft: handleUserLeft,
+            onHostChanged: handleHostChanged,
+            onRoomState: handleRoomState,
+            onSyncRequest: handleSyncRequest,
+            onUrlChange: handleRemoteUrlChange,
+            onUrlChangeAccepted: handleUrlChangeAccepted,
+            onActionDenied: handleActionDenied,
+            onForceSync: handleRemoteForceSync,
+            onAllReady: handleAllReady,
+            onWaitingForOthers: handleWaitingForOthers
+        };
+
+        const WAKE_START_GRACE_MS = 1200;
+        const WAKE_TOTAL_TIMEOUT_MS = 20000;
+        const wakeCancelToken = { cancelled: false };
+        let wakeSettled = false;
+        let wakeResult = 'pending';
+
+        const wakePromise = OpenSyncWebSocketClient.wakeServer((status, attempt) => {
+            if (!isMainFrame || isConnected || attemptId !== connectAttemptId) return;
+            if (status === 'waking' && attempt > 1) {
+                OpenSyncOverlay.updateStatus('Waking server...');
+                if (attempt === 2) {
+                    OpenSyncOverlay.addSystemMessage('Server is waking up, please wait...');
+                }
+            } else if (status === 'ready') {
+                OpenSyncOverlay.updateStatus('Connecting...');
+            }
+        }, wakeCancelToken);
+        const wakeTracked = wakePromise.then(
+            () => {
+                wakeSettled = true;
+                wakeResult = 'ready';
+                return true;
+            },
+            (error) => {
+                wakeSettled = true;
+                wakeResult = 'failed';
+                throw error;
+            }
+        );
+        wakeTracked.catch(() => {});
+
+        function waitForWake(ms) {
+            if (wakeSettled) return Promise.resolve(wakeResult);
+            return new Promise((resolve) => {
+                let done = false;
+                const timer = setTimeout(() => {
+                    if (done) return;
+                    done = true;
+                    resolve('pending');
+                }, ms);
+                wakeTracked.then(
+                    () => {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        resolve('ready');
+                    },
+                    () => {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        resolve('failed');
+                    }
+                );
+            });
+        }
 
         try {
             console.log('[OpenSync] Connecting to server:', serverUrl);
@@ -862,109 +982,83 @@
                 OpenSyncOverlay.updateStatus('Connecting...');
             }
 
-            // Quick wake check — cap at 10s total so room creation isn't blocked
-            // by page CSP blocking the fetch or Render cold-start delays.
-            // If wake fails, we fall through to WebSocket directly.
-            const WAKE_OVERALL_TIMEOUT = 10000;
-            const wakeCancelToken = { cancelled: false };
-            let wakeTimer = null;
-            try {
-                await Promise.race([
-                    OpenSyncWebSocketClient.wakeServer((status, attempt) => {
-                        if (!isMainFrame || isConnected || attemptId !== connectAttemptId) return;
-                        if (status === 'waking' && attempt > 1) {
-                            OpenSyncOverlay.updateStatus('Waking server...');
-                            if (attempt === 2) {
-                                OpenSyncOverlay.addSystemMessage('Server is waking up, please wait...');
-                            }
-                        } else if (status === 'ready') {
-                            OpenSyncOverlay.updateStatus('Connecting...');
-                        }
-                    }, wakeCancelToken),
-                    new Promise((_, reject) => {
-                        wakeTimer = setTimeout(() => {
-                            wakeCancelToken.cancelled = true;
-                            reject(new Error('Wake overall timeout'));
-                        }, WAKE_OVERALL_TIMEOUT);
-                    })
+            const startedAt = Date.now();
+            const wakeState = await waitForWake(WAKE_START_GRACE_MS);
+            if (attemptId !== connectAttemptId) {
+                wakeCancelToken.cancelled = true;
+                return false;
+            }
+
+            if (wakeState === 'ready') {
+                await OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+            } else if (wakeState === 'failed') {
+                console.warn('[OpenSync] Server wake skipped, connecting directly');
+                await OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+            } else {
+                // Server is still waking (or the page blocks the health fetch).
+                // Try the WebSocket now instead of waiting for the health poll
+                // to succeed, and supersede the attempt as soon as the wake
+                // request reports the server is ready.
+                const firstAttempt = OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+                const firstOutcome = await Promise.race([
+                    firstAttempt.then(
+                        () => ({ type: 'connected' }),
+                        (error) => ({ type: 'error', error })
+                    ),
+                    wakeTracked.then(
+                        () => ({ type: 'wake-ready' }),
+                        () => ({ type: 'wake-failed' })
+                    )
                 ]);
-            } catch (wakeErr) {
-                console.warn('[OpenSync] Server wake skipped, connecting directly:', wakeErr.message);
-            } finally {
-                if (wakeTimer) clearTimeout(wakeTimer);
-            }
 
-            if (attemptId !== connectAttemptId) {
-                return false;
-            }
+                if (attemptId !== connectAttemptId) {
+                    wakeCancelToken.cancelled = true;
+                    return false;
+                }
 
-            await OpenSyncWebSocketClient.connect(serverUrl, {
-                onConnect: () => {
-                    console.log('[OpenSync] Connected to server!');
-                    isConnected = true;
-                },
-                onDisconnect: () => {
-                    console.log('[OpenSync] Disconnected from server');
-                    isConnected = false;
-                    if (isMainFrame) {
-                        OpenSyncOverlay.updateStatus('Disconnected');
-                    }
-                },
-                onReconnecting: (attempt) => {
-                    console.log('[OpenSync] Reconnecting... attempt', attempt);
-                    isConnected = false;
-                    if (isMainFrame) {
-                        OpenSyncOverlay.updateStatus('Reconnecting (' + attempt + ')...');
-                    }
-                },
-                onReconnected: () => {
-                    console.log('[OpenSync] Reconnected to server!');
-                    if (isMainFrame) {
-                        OpenSyncOverlay.updateStatus('Syncing');
-                        OpenSyncOverlay.addSystemMessage('Reconnected!');
-                    }
-                },
-                onReconnectFailed: () => {
-                    console.log('[OpenSync] All reconnection attempts failed');
-                    isConnected = false;
-                    if (isMainFrame) {
-                        OpenSyncOverlay.updateStatus('Disconnected');
-                        if (!isInRedirectMode) {
-                            try {
-                                browser.runtime.sendMessage({ type: 'ROOM_DISCONNECTED' }).catch(() => { });
-                            } catch (e) { }
+                if (firstOutcome.type === 'wake-ready') {
+                    // Supersede a still-pending handshake with a fresh attempt
+                    // now that the server is confirmed awake.
+                    await OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+                } else if (firstOutcome.type === 'wake-failed') {
+                    await firstAttempt;
+                } else if (firstOutcome.type === 'error') {
+                    if (!wakeSettled) {
+                        if (isMainFrame) OpenSyncOverlay.updateStatus('Waking server...');
+                        const remaining = Math.max(0, WAKE_TOTAL_TIMEOUT_MS - (Date.now() - startedAt));
+                        const nextWakeState = await waitForWake(remaining);
+                        if (attemptId !== connectAttemptId) {
+                            wakeCancelToken.cancelled = true;
+                            return false;
                         }
+                        if (nextWakeState !== 'ready') {
+                            throw firstOutcome.error;
+                        }
+                        await OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+                    } else if (wakeResult === 'ready') {
+                        await OpenSyncWebSocketClient.connect(serverUrl, callbacks);
+                    } else {
+                        throw firstOutcome.error;
                     }
-                },
-                onError: (error) => {
-                    console.error('[OpenSync] Connection error:', error);
-                },
-                onRoomCreated: handleRoomCreated,
-                onRoomJoined: handleRoomJoined,
-                onRoomError: handleRoomError,
-                onVideoControl: handleRemoteVideoControl,
-                onSync: handleRemoteSync,
-                onChat: handleChatMessage,
-                onUserJoined: handleUserJoined,
-                onUserLeft: handleUserLeft,
-                onHostChanged: handleHostChanged,
-                onRoomState: handleRoomState,
-                onSyncRequest: handleSyncRequest,
-                onUrlChange: handleRemoteUrlChange,
-                onUrlChangeAccepted: handleUrlChangeAccepted,
-                onActionDenied: handleActionDenied,
-                onForceSync: handleRemoteForceSync,
-                onAllReady: handleAllReady,
-                onWaitingForOthers: handleWaitingForOthers
-            });
+                }
+            }
 
+            wakeCancelToken.cancelled = true;
             if (attemptId !== connectAttemptId) {
                 return false;
             }
 
+            initialAttempt = false;
             return true;
         } catch (error) {
-            console.error('[OpenSync] Failed to connect:', error);
+            wakeCancelToken.cancelled = true;
+            console.warn('[OpenSync] Failed to connect:', error);
+            if (attemptId === connectAttemptId) {
+                isConnected = false;
+                if (isMainFrame) {
+                    OpenSyncOverlay.updateStatus('Disconnected');
+                }
+            }
             return false;
         }
     }
