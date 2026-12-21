@@ -14,14 +14,17 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 let server;
 
-function getHealth() {
+function getHealth(path = '/health') {
     return new Promise((resolve, reject) => {
-        http.get(HEALTH_URL, res => {
+        http.get(`http://127.0.0.1:${TEST_PORT}${path}`, res => {
             let body = '';
             res.on('data', chunk => { body += chunk; });
             res.on('end', () => {
                 try {
-                    resolve(JSON.parse(body));
+                    const parsed = JSON.parse(body);
+                    parsed._statusCode = res.statusCode;
+                    parsed._headers = res.headers;
+                    resolve(parsed);
                 } catch (error) {
                     reject(error);
                 }
@@ -273,6 +276,48 @@ test('only the host can change the room video', async () => {
     } finally {
         host.close();
         guest.close();
+    }
+});
+
+test('health endpoint ignores query strings and disables caching', async () => {
+    const health = await getHealth('/health?probe=1');
+    assert.equal(health._statusCode, 200);
+    assert.equal(health.status, 'ok');
+    assert.equal(health._headers['cache-control'], 'no-store');
+});
+
+test('full room still accepts a reconnecting or replacing session', async () => {
+    const host = await new Client().open();
+    const guests = [];
+    let replacement = null;
+
+    try {
+        const created = await createRoom(host, 'FullHost', 'client-full-host');
+        const roomCode = created.payload.roomCode;
+
+        for (let i = 0; i < 31; i++) {
+            const guest = await new Client().open();
+            guests.push(guest);
+            await joinRoom(guest, roomCode, `Guest${i}`, `client-full-guest-${i}`);
+        }
+
+        // The room is at MAX_CLIENTS_PER_ROOM (32). Replacing an existing
+        // session must still work instead of returning "Room is full".
+        replacement = await new Client().open();
+        const rejoined = await joinRoom(replacement, roomCode, 'Guest0', 'client-full-guest-0');
+        assert.equal(rejoined.payload.isReconnection, true);
+        assert.equal(rejoined.payload.roomCode, roomCode);
+
+        // A brand-new participant is still rejected while the room is full.
+        const extra = await new Client().open();
+        extra.send('JOIN_ROOM', { roomCode, username: 'Extra', clientId: 'client-full-extra' });
+        const error = await extra.waitFor('ROOM_ERROR');
+        assert.equal(error.payload.message, 'Room is full');
+        extra.close();
+    } finally {
+        if (replacement) replacement.close();
+        guests.forEach(guest => guest.close());
+        host.close();
     }
 });
 
